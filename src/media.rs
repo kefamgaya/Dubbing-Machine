@@ -4,12 +4,14 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::Deserialize;
 use std::{
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
 
-const SAMPLE_RATE: u32 = 48_000;
+pub(crate) const SAMPLE_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 4096;
+const CROSSFADE_FRAMES: u64 = SAMPLE_RATE as u64 * 35 / 1000;
 
 #[derive(Deserialize)]
 struct Probe {
@@ -149,8 +151,10 @@ pub async fn normalize_background(
         source,
         output,
         &[
+            "-map",
+            "0:a:0",
             "-af",
-            "apad",
+            "aresample=48000:async=1:first_pts=0,apad",
             "-ac",
             "2",
             "-ar",
@@ -257,9 +261,63 @@ pub struct Clip {
     pub path: PathBuf,
 }
 
-pub fn mix_timeline(
+pub(crate) enum Soundtrack {
+    Bed(PathBuf),
+    Separated {
+        original: PathBuf,
+        music: PathBuf,
+        effects: PathBuf,
+    },
+}
+
+#[derive(Default)]
+struct DialogueMask {
+    spans: Vec<Range<u64>>,
+    next: usize,
+}
+
+impl DialogueMask {
+    fn new(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
+        let mut mask = Self::default();
+        for range in ranges {
+            if let Some(previous) = mask.spans.last_mut()
+                && range.start <= previous.end
+            {
+                previous.end = previous.end.max(range.end);
+            } else {
+                mask.spans.push(range);
+            }
+        }
+        mask
+    }
+
+    fn gain(&mut self, frame: u64) -> f32 {
+        while self
+            .spans
+            .get(self.next)
+            .is_some_and(|span| frame >= span.end)
+        {
+            self.next += 1;
+        }
+        let next = self
+            .spans
+            .get(self.next)
+            .map_or(0.0, |span| fade_gain(span.start.saturating_sub(frame)));
+        let previous = self
+            .next
+            .checked_sub(1)
+            .map_or(0.0, |index| fade_gain(frame - self.spans[index].end));
+        next.max(previous)
+    }
+}
+
+fn fade_gain(distance: u64) -> f32 {
+    1.0 - distance.min(CROSSFADE_FRAMES) as f32 / CROSSFADE_FRAMES as f32
+}
+
+pub(crate) fn mix_timeline(
     clips: &[Clip],
-    background: Option<&Path>,
+    soundtrack: Option<Soundtrack>,
     output: &Path,
     duration_ms: u64,
 ) -> Result<()> {
@@ -279,9 +337,21 @@ pub fn mix_timeline(
         })
         .collect::<Result<Vec<_>>>()?;
     ordered.sort_by_key(|clip| clip.0);
+    let mut mask = DialogueMask::new(ordered.iter().map(|&(start, end, _)| start..end));
     let mut remaining = ordered.into_iter().peekable();
     let mut active = Vec::new();
-    let mut bed = background.map(WavReader::open).transpose()?;
+    let (mut bed, mut stems) = match soundtrack {
+        Some(Soundtrack::Bed(path)) => (Some(WavReader::open(path)?), None),
+        Some(Soundtrack::Separated {
+            original,
+            music,
+            effects,
+        }) => (
+            Some(WavReader::open(original)?),
+            Some((WavReader::open(music)?, WavReader::open(effects)?)),
+        ),
+        None => (None, None),
+    };
     let mut writer = WavWriter::create(
         output,
         WavSpec {
@@ -299,7 +369,19 @@ pub fn mix_timeline(
         block.fill(0.0);
         if let Some(bed) = bed.as_mut() {
             for (target, sample) in block.iter_mut().zip(bed.samples::<i16>()) {
-                *target = f32::from(sample?) * 0.25;
+                *target = f32::from(sample?);
+            }
+        }
+        if let Some((music, effects)) = stems.as_mut() {
+            let mut separated = music.samples::<f32>().zip(effects.samples::<f32>());
+            for (offset, stereo) in block.chunks_exact_mut(2).enumerate() {
+                let gain = mask.gain(start + offset as u64);
+                for sample in stereo {
+                    let (music, effect) =
+                        separated.next().context("BandIt soundtrack ended early")?;
+                    let clean = (music? + effect?) * 32768.0;
+                    *sample += (clean - *sample) * gain;
+                }
             }
         }
         active.retain(|&(_, clip_end, _)| clip_end > start);

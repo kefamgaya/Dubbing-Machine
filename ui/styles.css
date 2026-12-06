@@ -131,6 +131,17 @@ svg { flex-shrink: 0; }
 .workflow .mode-switch button { flex: 1; padding-inline: 3px; }
 .workflow-status { color: #424a58; display: flex; align-items: center; gap: 7px; margin-top: 10px; font-size: 13px; }
 .workflow-status svg { color: var(--gold); }
+.soundtrack-summary { display: flex; align-items: flex-start; gap: 9px; padding: 10px; border-radius: 9px; background: #faf6ed; color: #694c17; }
+.soundtrack-summary > svg { flex-shrink: 0; margin-top: 1px; }
+.soundtrack-summary strong { display: block; font-size: 13px; font-weight: 700; }
+.soundtrack-summary p,.workflow-hint { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.soundtrack-summary .text-button { justify-content: flex-start; padding: 4px 0 0; min-height: 26px; font-size: 12px; }
+.workflow-progress,.bandit-progress progress { display: block; width: 100%; height: 7px; margin-top: 6px; accent-color: var(--gold); }
+.workflow-hint { margin-top: 6px; }
+.soundtrack-error { border: 1px solid #f0d5cf; background: #fef6f4; color: #882c20; border-radius: 9px; padding: 10px; margin-top: 10px; line-height: 1.45; font-size: 12px; }
+.soundtrack-error details { margin-top: 5px; overflow-wrap: anywhere; }
+.soundtrack-error summary { cursor: pointer; font-weight: 650; }
+.soundtrack-error details p { margin-top: 5px; white-space: pre-wrap; }
 .thin-progress { display: block; width: 100%; max-width: 370px; height: 5px; margin-top: 5px; border-radius: 4px; background: #dfe2ea; overflow: hidden; }
 .thin-progress i { display: block; background: #d99b15; height: 100%; border-radius: 4px; transition: width .22s ease; }
 .run-button,.step-buttons { margin-top: 13px; width: 100%; }
@@ -212,6 +223,22 @@ svg { flex-shrink: 0; }
 
 .brand-icon { object-fit: contain; background: transparent; box-shadow: none; transform: scale(1.13); }
 .settings-card { max-width: 835px; padding: 20px; }
+.bandit-setup { display: grid; gap: 14px; }
+.bandit-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.bandit-heading > div { flex: 1 1 220px; }
+.bandit-heading h2 { font-size: 17px; font-weight: 710; letter-spacing: -.02em; }
+.bandit-heading p,.bandit-description p,.bandit-note,.bandit-actions p,.bandit-actions small { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.bandit-status { color: #705418; background: #f8f0df; border-radius: 7px; padding: 4px 8px; font-size: 12px; font-weight: 650; }
+.bandit-controls { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px 20px; padding-top: 14px; border-top: 1px solid var(--line); }
+.bandit-description { flex: 1 1 250px; }
+.bandit-description strong { font-size: 14px; }
+.bandit-controls label { display: grid; gap: 4px; font-size: 13px; font-weight: 650; }
+.bandit-controls select { min-height: 38px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; background: #fcfcfd; font: inherit; }
+.bandit-progress p,.bandit-actions,.bandit-ready { display: flex; align-items: center; gap: 8px; }
+.bandit-progress p { font-size: 13px; }
+.bandit-actions { flex-wrap: wrap; }
+.bandit-ready { font-weight: 650; color: #156b41; font-size: 13px; }
+.bandit-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .settings-workflow { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
 .settings-workflow h2,.model-copy h3 { font-size: 16px; font-weight: 700; letter-spacing: -.018em; }
 .settings-workflow p,.model-copy p { margin-top: 3px; font-size: 13px; }

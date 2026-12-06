@@ -6,8 +6,8 @@ use dubbing_machine::{
     media,
     pipeline::{self, ManualStage, RunMode, Through},
     project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
-    providers::{CloudInference, Provider, Settings, Workflow},
-    storage,
+    providers::{BanditDevice, CloudInference, Provider, Settings, Workflow},
+    separation, storage,
     tools::ToolManager,
     updates,
     voice::{self, VoiceMatch},
@@ -223,10 +223,21 @@ struct Detail {
     transcript: Option<Vec<Segment>>,
     translations: BTreeMap<u32, String>,
     translation_ready: bool,
+    soundtrack: SoundtrackSource,
+    can_render_saved: bool,
     voices: BTreeMap<String, VoiceMatch>,
     default_voice: String,
     models: ModelConfig,
     model_override: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SoundtrackSource {
+    Automatic,
+    Separated,
+    Provided,
+    Original,
 }
 
 fn file_asset(app: &AppHandle, path: &Path) -> Result<Option<String>> {
@@ -307,13 +318,39 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
         &speakers,
         &settings.default_voice,
     );
+    let summary = summary(app, library, path, &project)?;
+    let soundtrack = if path.join("audio/background.wav").is_file() {
+        SoundtrackSource::Provided
+    } else if transcript.as_ref().is_some_and(Vec::is_empty) {
+        SoundtrackSource::Original
+    } else if ["dialogue.wav", "music.wav", "effects.wav"]
+        .iter()
+        .all(|name| path.join("audio/bandit-v2").join(name).is_file())
+    {
+        SoundtrackSource::Separated
+    } else {
+        SoundtrackSource::Automatic
+    };
+    let can_render_saved = translation_ready
+        && matches!(
+            summary.progress.stage,
+            Stage::PreparingSeparator | Stage::SeparatingAudio | Stage::Rendering | Stage::Complete
+        )
+        && transcript.as_ref().is_some_and(|lines| {
+            lines.iter().all(|line| {
+                path.join(format!("audio/generated/segment_{:03}.wav", line.id))
+                    .is_file()
+            })
+        });
     Ok(Detail {
-        summary: summary(app, library, path, &project)?,
+        summary,
         original: file_asset(app, &path.join(&project.original))?
             .context("Original video file is missing")?,
         export: file_asset(app, &path.join("exports/dubbed.mp4"))?,
         transcript,
         translation_ready,
+        soundtrack,
+        can_render_saved,
         translations: translated
             .segments
             .into_iter()
@@ -438,8 +475,8 @@ async fn process_project(
         let path = library.project(&id)?;
         let manager = ToolManager::new(&library.data);
         if matches!(action, Action::Render) {
-            let tools = manager.resolve(true).await?;
-            pipeline::render(&path, &tools).await?;
+            let tools = manager.resolve(false).await?;
+            pipeline::render_with_device(&path, &tools, library.settings()?.bandit_device).await?;
         } else {
             let run_mode = match action {
                 Action::Automatic => RunMode::Through(Through::Export),
@@ -671,6 +708,49 @@ fn save_preferences(library: State<'_, Library>, preferences: Preferences) -> Ip
 }
 
 #[tauri::command]
+fn bandit_status(library: State<'_, Library>) -> Ipc<separation::Availability> {
+    ipc(library
+        .settings()
+        .and_then(|settings| separation::status(settings.bandit_device)))
+}
+
+#[tauri::command]
+fn set_bandit_device(
+    library: State<'_, Library>,
+    device: BanditDevice,
+) -> Ipc<separation::Availability> {
+    ipc((|| {
+        let _lock = project::lock(&library.root)?;
+        ensure!(
+            !matches!(device, BanditDevice::Cuda) || BanditDevice::CUDA_SUPPORTED,
+            "BandIt CUDA setup is available on Windows and Linux x64"
+        );
+        let availability = separation::status(device)?;
+        let mut settings = library.settings()?;
+        settings.bandit_device = device;
+        storage::save(&library.root.join("settings.json"), &settings)?;
+        Ok(availability)
+    })())
+}
+
+#[tauri::command]
+async fn install_bandit(
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    on_progress: tauri::ipc::Channel<separation::SetupProgress>,
+) -> Ipc<separation::Availability> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let device = library.settings()?.bandit_device;
+        separation::install(device, move |progress| {
+            let _ = on_progress.send(progress);
+        })
+        .await
+    }
+    .await)
+}
+
+#[tauri::command]
 async fn key_status() -> Ipc<[bool; 2]> {
     tauri::async_runtime::spawn_blocking(|| {
         [Provider::Gemini.has_key(), Provider::OpenRouter.has_key()]
@@ -766,6 +846,9 @@ fn main() {
             set_speaker,
             get_preferences,
             save_preferences,
+            bandit_status,
+            set_bandit_device,
+            install_bandit,
             key_status,
             save_key,
             reveal_project,

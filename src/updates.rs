@@ -1,5 +1,5 @@
 use crate::{storage, tools::executable};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use minisign_verify::{PublicKey, Signature};
 use reqwest::{Client, Url};
 use semver::Version;
@@ -44,30 +44,43 @@ pub(crate) fn check_due(last_check: u64) -> bool {
 }
 
 pub(crate) async fn lock(path: &Path) -> Result<File> {
+    lock_with_timeout(path, Duration::from_secs(10)).await
+}
+
+pub(crate) async fn lock_with_timeout(path: &Path, timeout: Duration) -> Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    for _ in 0..40 {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "Another operation still holds {}",
+                    path.display()
+                );
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(error) => return Err(error.into()),
         }
     }
-    bail!("An update is already in progress")
 }
 
 pub(crate) fn client() -> Result<Client> {
+    client_with_timeout(Duration::from_secs(240))
+}
+
+pub(crate) fn client_with_timeout(timeout: Duration) -> Result<Client> {
     Ok(Client::builder()
         .https_only(true)
         .user_agent(concat!("Dubbing-Machine/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(240))
+        .timeout(timeout)
         .build()?)
 }
 
@@ -106,6 +119,17 @@ pub(crate) async fn download(
     size: u64,
     digest: &str,
 ) -> Result<()> {
+    download_with_progress(client, url, path, size, digest, |_, _| {}).await
+}
+
+pub(crate) async fn download_with_progress(
+    client: &Client,
+    url: Url,
+    path: &Path,
+    size: u64,
+    digest: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
     let mut response = client.get(url).send().await?.error_for_status()?;
     if let Some(length) = response.content_length() {
         ensure!(
@@ -116,11 +140,17 @@ pub(crate) async fn download(
     let mut file = File::create_new(path)?;
     let mut hasher = Sha256::new();
     let mut copied = 0;
+    let mut reported = 0;
+    progress(0, size);
     while let Some(chunk) = response.chunk().await? {
         copied += chunk.len() as u64;
         ensure!(copied <= size, "Update download exceeded its declared size");
         hasher.update(&chunk);
         file.write_all(&chunk)?;
+        if copied == size || copied - reported >= 4 * 1024 * 1024 {
+            progress(copied, size);
+            reported = copied;
+        }
     }
     ensure!(
         copied == size && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(digest),

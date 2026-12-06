@@ -21,6 +21,7 @@ pub struct MediaTools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     pub(crate) h264_encoder: bool,
+    pub(crate) offline: bool,
 }
 
 impl MediaTools {
@@ -65,6 +66,7 @@ impl MediaTools {
             ffmpeg,
             ffprobe,
             h264_encoder: has_encoder("libx264"),
+            offline: false,
         })
     }
 }
@@ -101,6 +103,12 @@ impl ToolManager {
     }
 
     pub async fn resolve(&self, offline: bool) -> Result<MediaTools> {
+        let mut tools = self.resolve_tools(offline).await?;
+        tools.offline = offline;
+        Ok(tools)
+    }
+
+    async fn resolve_tools(&self, offline: bool) -> Result<MediaTools> {
         let state: State = storage::load_or_default(&self.state_path())?;
         if let Ok(tools) = self.active(&state).await {
             if !offline && updates::check_due(state.last_check) {
@@ -181,8 +189,15 @@ impl ToolManager {
                 fs::create_dir(&staged)?;
                 let is_zip = name.ends_with(".zip");
                 let staged_for_extract = staged.clone();
-                tokio::task::spawn_blocking(move || unpack(&archive, &staged_for_extract, is_zip))
-                    .await??;
+                tokio::task::spawn_blocking(move || {
+                    unpack(
+                        &archive,
+                        &staged_for_extract,
+                        is_zip,
+                        &[executable("ffmpeg"), executable("ffprobe")],
+                    )
+                })
+                .await??;
                 MediaTools::in_directory(&staged).await?;
                 fs::rename(&staged, &destination)?;
                 MediaTools::in_directory(&destination).await?
@@ -240,8 +255,12 @@ fn platform_asset(os: &str, arch: &str) -> Result<String> {
     Ok(format!("ffmpeg-{platform}-{arch}.{extension}"))
 }
 
-fn unpack(archive: &Path, destination: &Path, zip: bool) -> Result<()> {
-    let expected = [executable("ffmpeg"), executable("ffprobe")];
+pub(crate) fn unpack(
+    archive: &Path,
+    destination: &Path,
+    zip: bool,
+    expected: &[String],
+) -> Result<()> {
     let file = fs::File::open(archive)?;
     if zip {
         let mut archive = zip::ZipArchive::new(file)?;
@@ -276,7 +295,7 @@ fn unpack(archive: &Path, destination: &Path, zip: bool) -> Result<()> {
     }
     ensure!(
         expected.iter().all(|name| destination.join(name).is_file()),
-        "FFmpeg archive is missing a required executable"
+        "Archive is missing a required executable"
     );
     Ok(())
 }

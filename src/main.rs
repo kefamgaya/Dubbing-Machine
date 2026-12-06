@@ -138,7 +138,11 @@ async fn main() -> Result<()> {
         }
         Command::Render { project } => {
             let tools = manager.resolve(offline).await?;
-            pipeline::render(&project, &tools).await?;
+            let settings: Settings = find_settings(&project.canonicalize()?)
+                .map(|path| storage::load_or_default(&path))
+                .transpose()?
+                .unwrap_or_default();
+            pipeline::render_with_device(&project, &tools, settings.bandit_device).await?;
             print_status(&project)?;
         }
         Command::Status { project } => print_status(&project)?,

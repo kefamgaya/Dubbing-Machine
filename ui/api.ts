@@ -1,9 +1,9 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 export type Mode = 'automatic' | 'manual';
 export type Provider = 'gemini' | 'open_router';
 export type Action = 'automatic' | 'transcribe' | 'translate' | 'dub' | 'render';
-export type Stage = 'imported' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'rendering' | 'complete';
+export type Stage = 'imported' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'preparing_separator' | 'separating_audio' | 'rendering' | 'complete';
 export interface Progress {
   stage: Stage; completed: number; total: number; last_error: string | null;
   rate_limit: { provider: Provider; retry_at_ms: number; attempt: number; max_retries: number } | null;
@@ -38,9 +38,17 @@ export interface VoiceMatch {
 export interface Detail {
   summary: Summary; original: string; export: string | null; transcript: Segment[] | null;
   translations: Record<number, string>; translation_ready: boolean;
+  soundtrack: 'automatic' | 'separated' | 'provided' | 'original'; can_render_saved: boolean;
   voices: Record<string, VoiceMatch>; default_voice: string; models: ModelConfig; model_override: boolean;
 }
-export interface Preferences { source: string; target: string; workflow: Mode; default_voice: string; models: ModelConfig }
+export interface Preferences {
+  source: string; target: string; workflow: Mode; default_voice: string; models: ModelConfig;
+}
+export type BanditDevice = 'cpu' | 'cuda';
+export interface BanditStatus {
+  device: BanditDevice; cuda_supported: boolean; model_installed: boolean; runtime_installed: boolean;
+}
+export type BanditProgress = { stage: 'downloading_model'; downloaded: number; total: number } | { stage: 'installing_runtime' };
 export type UpdateStatus = { status: 'current' } | { status: 'ready'; version: string };
 export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode }
 
@@ -55,6 +63,13 @@ export const api = {
   voice: (id: string, speaker: string, voice: string | null) => invoke<Detail>('set_speaker', { id, speaker, voice }),
   preferences: () => invoke<Preferences>('get_preferences'),
   savePreferences: (preferences: Preferences) => invoke<void>('save_preferences', { preferences }),
+  banditStatus: () => invoke<BanditStatus>('bandit_status'),
+  banditDevice: (device: BanditDevice) => invoke<BanditStatus>('set_bandit_device', { device }),
+  installBandit: (progress: (value: BanditProgress) => void) => {
+    const onProgress = new Channel<BanditProgress>();
+    onProgress.onmessage = progress;
+    return invoke<BanditStatus>('install_bandit', { onProgress });
+  },
   keys: () => invoke<[boolean, boolean]>('key_status'),
   key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),
   reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
@@ -67,7 +82,7 @@ export const api = {
 export const title: Record<Stage, string> = {
   imported: 'Ready to dub', extracting: 'Preparing audio', transcribing: 'Transcribing',
   transcript_ready: 'Transcript ready', translating: 'Translating', translation_ready: 'Translation ready',
-  synthesizing: 'Generating voices', rendering: 'Rendering video', complete: 'Completed',
+  synthesizing: 'Generating voices', preparing_separator: 'Preparing soundtrack tools', separating_audio: 'Separating music and effects', rendering: 'Rendering final video', complete: 'Completed',
 };
 
 export const asset = (path: string) => convertFileSrc(path);

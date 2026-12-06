@@ -72,6 +72,8 @@ pub enum Stage {
     Translating,
     TranslationReady,
     Synthesizing,
+    PreparingSeparator,
+    SeparatingAudio,
     Rendering,
     Complete,
 }

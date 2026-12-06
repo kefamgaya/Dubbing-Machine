@@ -32,6 +32,14 @@ Open the Windows installer or the macOS disk image. On Linux, make the extracted
 
 FFmpeg and FFprobe are selected from PATH when available. Otherwise, the app downloads and verifies both tools on first use. It checks managed installations for updates and keeps the working version if an update fails.
 
+### Preserve the original soundtrack
+
+When a project contains dialogue, BandIt v2 separates the source soundtrack locally into dialogue, music, and effects. The export keeps the original audio between lines and mixes the music and effects under the new voices during each line. A supplied music-and-effects file at `audio/background.wav` takes priority. A video with no detected dialogue keeps its original soundtrack.
+
+In **Settings → Soundtrack separation**, choose a processing device and select **Download BandIt** to prepare it before dubbing. The multilingual model download is about 447 MB, plus the local runtime. The first render can also set it up automatically. After setup, separation works offline and adds zero API charges. CPU is the default. Windows and Linux x64 can use an optional NVIDIA CUDA runtime, which needs a larger download. BandIt can fall back to CPU when CUDA is unavailable or runs out of memory during inference.
+
+The project keeps the three stereo stems under `audio/bandit-v2/` so you can **Re-render saved audio** without separating again or generating new voices. Interrupted separation resumes from the last completed audio block. The uncompressed stems use about 4.1 GB per hour of source audio. Separation can leave traces of the original voice or soften overlapping sounds. A clean music-and-effects track from the original editor gives the best result when available. [BandIt v2 source](https://github.com/kwatcharasupat/bandit-v2) · [Official model weights and CC BY-SA 4.0 license](https://zenodo.org/records/12701995) · [Inference runtime](https://github.com/openmirlab/bandit-infer)
+
 ### Voices and models
 
 During transcription, AI suggests a Gemini voice for each detected speaker using audible cues such as masculine or feminine vocal presentation. Unclear matches use the fallback voice. Open **Voices** to review matches or override them. Older transcripts can gain voice suggestions by enabling **Refresh saved dialogue with selected models** and running **Transcribe** again.
@@ -96,7 +104,7 @@ cargo run --locked -- cost "Dubbing Machine/projects/Episode-01"
 cargo test --locked
 ```
 
-Use `run --stage transcribe`, `run --stage translate`, or `run --stage dub` to run one stage. Use `--offline render` to rebuild an export from saved audio without network access. The tests use FFmpeg and FFprobe on PATH and simulated AI. The standalone CLI updater uses a separate Minisign-signed manifest configured through `DUBBING_MACHINE_UPDATE_FEED` and `DUBBING_MACHINE_UPDATE_PUBLIC_KEY`.
+Use `run --stage transcribe`, `run --stage translate`, or `run --stage dub` to run one stage. Use `--offline render` to rebuild an export from saved audio after BandIt setup, with cached stems, or with a supplied background track. The tests use FFmpeg and FFprobe on PATH and fixture AI responses and stems. The standalone CLI updater uses a separate Minisign-signed manifest configured through `DUBBING_MACHINE_UPDATE_FEED` and `DUBBING_MACHINE_UPDATE_PUBLIC_KEY`.
 
 ## License
 

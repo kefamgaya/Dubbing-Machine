@@ -73,6 +73,7 @@ pub struct Settings {
     pub openrouter_speech_model: String,
     pub default_voice: String,
     pub workflow: Workflow,
+    pub bandit_device: BanditDevice,
     pub gemini_rates: BTreeMap<String, GeminiRates>,
 }
 
@@ -90,9 +91,25 @@ impl Default for Settings {
             openrouter_speech_model: "google/gemini-3.8-flash-tts".into(),
             default_voice: "Kore".into(),
             workflow: Workflow::Automatic,
+            bandit_device: BanditDevice::Cpu,
             gemini_rates: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BanditDevice {
+    #[default]
+    Cpu,
+    Cuda,
+}
+
+impl BanditDevice {
+    pub const CUDA_SUPPORTED: bool = cfg!(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ));
 }
 
 impl Settings {

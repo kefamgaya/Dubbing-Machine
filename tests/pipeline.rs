@@ -13,6 +13,50 @@ use std::{
     process::Command,
 };
 
+fn save_fixture_stems(project: &std::path::Path) -> Result<()> {
+    let directory = project.join("audio/bandit-v2");
+    fs::create_dir(&directory)?;
+    for (name, frequency) in [("dialogue", 300.0), ("music", 500.0), ("effects", 900.0)] {
+        let mut wav = hound::WavWriter::create(
+            directory.join(format!("{name}.wav")),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )?;
+        for frame in 0..115_200 {
+            let active = name != "effects" || (28_800..33_600).contains(&frame);
+            let sample = if active {
+                (std::f32::consts::TAU * frequency * frame as f32 / 48_000.0).sin() * 0.05
+            } else {
+                0.0
+            };
+            wav.write_sample(sample)?;
+            wav.write_sample(sample)?;
+        }
+        wav.finalize()?;
+    }
+    Ok(())
+}
+
+fn tone_at(samples: &[i16], frequency: f32) -> f32 {
+    let (real, imaginary) =
+        samples
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(real, imaginary), (i, sample)| {
+                let (sin, cos) =
+                    (std::f32::consts::TAU * frequency * i as f32 / 48_000.0).sin_cos();
+                (
+                    real + f32::from(*sample) * cos,
+                    imaginary + f32::from(*sample) * sin,
+                )
+            });
+    2.0 * real.hypot(imaginary) / samples.len() as f32
+}
+
 #[derive(Default)]
 struct Fixture {
     transcriptions: Cell<usize>,
@@ -144,6 +188,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
 
     let project =
         project::import(&media, data.path(), "Demo", &video, "English", "Swahili").await?;
+    save_fixture_stems(&project)?;
     let inference = Fixture::default();
     let settings = Settings::default();
     let prerequisite = pipeline::run(
@@ -258,6 +303,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
         "Swahili",
     )
     .await?;
+    save_fixture_stems(&automatic)?;
     pipeline::run(
         &automatic,
         &settings,
@@ -290,20 +336,27 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect();
+    let pause = &samples[4800..9600];
+    let line_and_effect = &samples[28_800..33_600];
     assert!(
-        samples[4800..9600]
-            .iter()
-            .all(|sample| sample.unsigned_abs() < 100)
+        tone_at(pause, 300.0) > 1000.0,
+        "original soundtrack between lines"
     );
     assert!(
-        samples[19_200..28_800]
-            .iter()
-            .any(|sample| sample.unsigned_abs() > 1000)
+        tone_at(line_and_effect, 300.0) < 250.0,
+        "original dialogue suppressed"
     );
     assert!(
-        samples[45_600..52_800]
-            .iter()
-            .all(|sample| sample.unsigned_abs() < 100)
+        tone_at(line_and_effect, 500.0) > 900.0,
+        "music under the new dialogue"
+    );
+    assert!(
+        tone_at(line_and_effect, 900.0) > 900.0,
+        "effects under the new dialogue"
+    );
+    assert!(
+        tone_at(line_and_effect, 240.0) > 700.0,
+        "generated dialogue"
     );
 
     fs::remove_file(export)?;
@@ -340,6 +393,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
         "Swahili",
     )
     .await?;
+    save_fixture_stems(&interrupted)?;
     inference.fail_speech_at.set(Some(6));
     let error = pipeline::run(
         &interrupted,

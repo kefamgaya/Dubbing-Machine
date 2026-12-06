@@ -3,8 +3,10 @@ use crate::{
     media::{self, Clip},
     project::{self, Progress, Project, Segment, Speakers, Stage, TranslatedSegment, Translation},
     providers::{
-        Inference, InferenceEngine, Provider, ResponseError, Settings, Speech, Usage, Utterance,
+        BanditDevice, Inference, InferenceEngine, Provider, ResponseError, Settings, Speech, Usage,
+        Utterance,
     },
+    separation::{Separator, Stems},
     storage,
     tools::MediaTools,
 };
@@ -75,11 +77,19 @@ pub async fn run_with_refresh(
 }
 
 pub async fn render(path: &Path, media_tools: &MediaTools) -> Result<()> {
+    render_with_device(path, media_tools, BanditDevice::default()).await
+}
+
+pub async fn render_with_device(
+    path: &Path,
+    media_tools: &MediaTools,
+    device: BanditDevice,
+) -> Result<()> {
     let path = path.canonicalize()?;
     let _lock = project::lock(&path)?;
     let project = project::open(&path)?;
     let mut job = Job::open(&path, Some(media_tools))?;
-    let result = job.render_saved(&project).await;
+    let result = job.render_saved(&project, device).await;
     job.finish(result)
 }
 
@@ -182,7 +192,8 @@ impl<'a> Job<'a> {
 
         self.synthesize(project, &transcript, &translated, settings, inference)
             .await?;
-        self.render_timeline(project, &transcript).await
+        self.render_timeline(project, &transcript, settings.bandit_device)
+            .await
     }
 
     fn saved_transcript(&self, project: &Project) -> Result<Vec<Segment>> {
@@ -437,23 +448,32 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
-    async fn render_saved(&mut self, project: &Project) -> Result<()> {
+    async fn render_saved(&mut self, project: &Project, device: BanditDevice) -> Result<()> {
         self.checkpoint(Stage::Rendering, 0, 1)?;
         let transcript = self.saved_transcript(project)?;
-        let translation: Translation = storage::load(&self.path.join("translation.json"))?;
+        let translation: Translation =
+            storage::load_or_default(&self.path.join("translation.json"))?;
         media::subtitles(
             &self.path.join("subtitles/original.srt"),
             &transcript,
             |segment| &segment.text,
         )?;
         self.translation_subtitles(project, &transcript, &translation)?;
-        self.render_timeline(project, &transcript).await
+        self.render_timeline(project, &transcript, device).await
     }
 
-    async fn render_timeline(&mut self, project: &Project, transcript: &[Segment]) -> Result<()> {
-        self.checkpoint(Stage::Rendering, 0, transcript.len() + 1)?;
+    async fn render_timeline(
+        &mut self,
+        project: &Project,
+        transcript: &[Segment],
+        device: BanditDevice,
+    ) -> Result<()> {
         let tools = self.media_tools()?;
         let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
+        let soundtrack = self
+            .soundtrack(project, transcript.is_empty(), scratch.path(), device)
+            .await?;
+        self.checkpoint(Stage::Rendering, 0, transcript.len() + 1)?;
         let mut clips = Vec::new();
         for (index, segment) in transcript.iter().enumerate() {
             let input = self.generated_audio(segment.id);
@@ -469,19 +489,11 @@ impl<'a> Job<'a> {
             self.checkpoint(Stage::Rendering, index + 1, transcript.len() + 1)?;
         }
 
-        let background = self.path.join("audio/background.wav");
-        let bed = if background.try_exists()? {
-            let wav = scratch.path().join("background.wav");
-            media::normalize_background(tools, &background, &wav, project.duration_ms).await?;
-            Some(wav)
-        } else {
-            None
-        };
         let mix = scratch.path().join("mix.wav");
         let destination = mix.clone();
         let duration_ms = project.duration_ms;
         tokio::task::spawn_blocking(move || {
-            media::mix_timeline(&clips, bed.as_deref(), &destination, duration_ms)
+            media::mix_timeline(&clips, soundtrack, &destination, duration_ms)
         })
         .await??;
 
@@ -496,6 +508,56 @@ impl<'a> Job<'a> {
         .await?;
         storage::copy(&output, &self.path.join("exports/dubbed.mp4"))?;
         self.checkpoint(Stage::Complete, transcript.len() + 1, transcript.len() + 1)
+    }
+
+    async fn soundtrack(
+        &mut self,
+        project: &Project,
+        no_dialogue: bool,
+        scratch: &Path,
+        device: BanditDevice,
+    ) -> Result<Option<media::Soundtrack>> {
+        let tools = self.media_tools()?;
+        let override_track = self.path.join("audio/background.wav");
+        let original = self.path.join(&project.original);
+        let normalized = scratch.join("soundtrack.wav");
+        if override_track.try_exists()? {
+            media::normalize_background(tools, &override_track, &normalized, project.duration_ms)
+                .await?;
+            return Ok(Some(media::Soundtrack::Bed(normalized)));
+        }
+        if !media::has_audio(tools, &original).await? {
+            return Ok(None);
+        }
+        media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
+        if no_dialogue {
+            return Ok(Some(media::Soundtrack::Bed(normalized)));
+        }
+
+        let folder = self.path.join("audio/bandit-v2");
+        let stems = Stems::new(&folder);
+        if folder.try_exists()? {
+            stems.validate(project.duration_ms).context("Cached BandIt stems are incomplete. Move audio/bandit-v2 out of the project and render again")?;
+        } else {
+            self.checkpoint(Stage::PreparingSeparator, 0, 0)?;
+            let separator = Separator::prepare(tools.offline, device).await?;
+            self.checkpoint(Stage::SeparatingAudio, 0, 0)?;
+            let staging = self.path.join(".work/bandit-v2");
+            fs::create_dir_all(&staging)?;
+            let new_stems = Stems::new(&staging);
+            separator
+                .separate(&normalized, &new_stems, |done, total| {
+                    self.checkpoint(Stage::SeparatingAudio, done, total)
+                })
+                .await?;
+            new_stems.validate(project.duration_ms)?;
+            fs::rename(staging, folder)?;
+        }
+        Ok(Some(media::Soundtrack::Separated {
+            original: normalized,
+            music: stems.music,
+            effects: stems.effects,
+        }))
     }
 
     fn translation_subtitles(

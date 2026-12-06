@@ -9,6 +9,7 @@ import {
   MoreHorizontal, Play, Plus, Search, Settings2, Square, Upload, Video, X, Zap,
 } from 'lucide-react';
 import { ModelFields, recommendedModels } from './Models';
+import { BanditSettings, useBanditSetup } from './BanditSettings';
 import { api, asset, duration, title, usd, type Action, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
@@ -240,9 +241,17 @@ function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: (
   </Modal>;
 }
 
-function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo }: {
+const soundtrackCopy: Record<Detail['soundtrack'], string> = {
+  automatic: 'BandIt keeps the music and effects under your new voices.',
+  separated: 'Music and effects are saved and ready to reuse.',
+  provided: 'Your music and effects track will be used.',
+  original: 'The original audio is kept when there’s no dialogue.',
+};
+
+function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo, openSoundtrackSettings }: {
   detail: Detail; busy?: Action; back: () => void; run: (action: Action, refresh: boolean) => void; setMode: (mode: Mode) => void;
   update: (action: Promise<Detail>) => void; reveal: () => void; exportVideo: () => void;
+  openSoundtrackSettings: () => void;
 }) {
   const [tab, setTab] = useState<'Transcript' | 'Translation' | 'Voices'>('Transcript');
   const [editing, setEditing] = useState<number>();
@@ -252,6 +261,8 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const [refresh, setRefresh] = useState(false);
   const { summary, transcript, translations, translation_ready } = detail;
   const { progress } = summary;
+  const soundtrackStage = progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
+  const soundtrackError = !busy && soundtrackStage && progress.last_error;
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
   const wait = busy ? progress.rate_limit : null;
   const retrySeconds = wait ? Math.max(0, Math.ceil((wait.retry_at_ms - Date.now()) / 1000)) : 0;
@@ -302,21 +313,36 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
         <section className="workspace-card workflow">
           <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={!!busy} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
           <ModeSwitch mode={summary.workflow} change={setMode} disabled={!!busy}/>
+          <div className="soundtrack-summary">
+            <Layers size={17} aria-hidden="true"/>
+            <div>
+              <strong>Keep music and effects</strong>
+              <p>{soundtrackCopy[detail.soundtrack]}</p>
+              {detail.soundtrack === 'automatic' && <button className="text-button" onClick={openSoundtrackSettings}>BandIt setup <ArrowRight size={13}/></button>}
+            </div>
+          </div>
           <div className="workflow-status" role="status">
             {busy && <LoaderCircle className="spin" size={17}/>}<span>{wait
               ? `${wait.provider === 'gemini' ? 'Gemini' : 'OpenRouter'} rate limit · Retry ${wait.attempt}/${wait.max_retries}${retrySeconds ? ` in ${retrySeconds}s` : ' now'}`
               : `${title[progress.stage]}${busy && progress.total > 0 ? ` · ${percent}%` : ''}`}</span>
           </div>
-          {busy && <span className="thin-progress"><i style={{ width: `${percent}%` }}/></span>}
-          {progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
+          {busy && progress.total > 0 && <progress className="workflow-progress" aria-label={title[progress.stage]} value={progress.completed} max={progress.total}/>}
+          {busy && soundtrackStage && <p className="workflow-hint">{progress.stage === 'preparing_separator'
+            ? 'The first run may download the local model and runtime.'
+            : 'BandIt is separating the original track on this device.'}</p>}
+          {soundtrackError ? <div className="soundtrack-error">
+            <p role="alert">Soundtrack separation stopped. {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
+            <details><summary>See error details</summary><p>{soundtrackError}</p></details>
+          </div> : progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
           {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
-          {summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={!!busy} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
+          {soundtrackError && detail.can_render_saved ? <button className="button primary run-button" onClick={() => run('render', false)}><Play size={17}/> Retry soundtrack and render</button>
+            : summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={!!busy} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
             <div className="step-buttons">
               <button className="button secondary" disabled={!!busy} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
               <button className="button secondary" disabled={!!busy || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
-              <button className="button primary" disabled={!!busy || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and export {progress.stage === 'complete' && <Check size={17}/>}</button>
+              <button className="button primary" disabled={!!busy || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
             </div>}
-          {detail.export && progress.stage === 'complete' && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
+          {detail.can_render_saved && !soundtrackError && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
         </section>
         <CostPanel item={summary}/>
       </aside>
@@ -334,10 +360,12 @@ type AppUpdateControl = {
   check: () => void; install: () => void;
 };
 
-function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate }: {
+function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, bandit, backToProject }: {
   page: 'Voices' | 'Presets' | 'Settings'; preferences: Preferences;
   onSave: (value: Preferences) => Promise<void>; openKeys: () => void; notify: (message: string) => void;
   appUpdate: AppUpdateControl;
+  bandit: ReturnType<typeof useBanditSetup>;
+  backToProject?: () => void;
 }) {
   const [draft, setDraft] = useState(preferences);
   const [busy, setBusy] = useState(false);
@@ -353,7 +381,8 @@ function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate }: 
   }
   const defaults = [['English → Swahili', 'English', 'Swahili'], ['Auto-detect → Swahili', 'auto', 'Swahili'], ['Swahili → English', 'Swahili', 'English']];
   return <main className="inner-page">
-    <div className="page-heading"><h1>{page}</h1></div>
+    <div className="page-heading"><h1>{page}</h1>{backToProject && <button className="text-button" onClick={backToProject}><ArrowLeft size={16}/> Back to project</button>}</div>
+    {page === 'Settings' && <BanditSettings setup={bandit}/>}
     <form className={`workspace-card preferences form ${page === "Settings" ? "settings-card" : ""}`} onSubmit={store}>
       {page === 'Voices' ? <>
         <div className="card-title"><h2>Fallback Gemini voice</h2></div>
@@ -404,6 +433,7 @@ export function App() {
   const [page, setPage] = useState<Page>('Home');
   const [projects, setProjects] = useState<Summary[]>([]);
   const [active, setActive] = useState<string>();
+  const [returnProject, setReturnProject] = useState<string>();
   const [detail, setDetail] = useState<Detail>();
   const [preferences, setPreferences] = useState(initialPreferences);
   const [jobs, setJobs] = useState<Record<string, Action>>({});
@@ -419,9 +449,11 @@ export function App() {
   const checkingRef = useRef(false);
   const announcedVersion = useRef<string | undefined>(undefined);
   const activeRef = useRef<string | undefined>(undefined);
+  const appContent = useRef<HTMLDivElement>(null);
   const pollBusy = Object.keys(jobs).length > 0;
 
   const notify = useCallback((value: string) => setMessage(value), []);
+  const bandit = useBanditSetup(page === 'Settings', pollBusy, notify);
   const checkAppUpdate = useCallback(async (manual = false) => {
     if (checkingRef.current) return;
     checkingRef.current = true;
@@ -520,11 +552,14 @@ export function App() {
   function navigate(destination: Page) {
     activeRef.current = undefined;
     setActive(undefined);
+    setReturnProject(undefined);
     setPage(destination);
+    appContent.current?.scrollTo({ top: 0 });
   }
   function openProject(id: string) {
     setPage('Projects');
     setActive(id);
+    setReturnProject(undefined);
     activeRef.current = id;
     void api.project(id).then(value => { if (activeRef.current === id) setDetail(value); }).catch(error => notify(String(error)));
   }
@@ -570,17 +605,19 @@ export function App() {
         )}</nav>
         <button className="api-keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
       </aside>
-      <div className="app-content">
+      <div className="app-content" ref={appContent}>
         {active ? detail?.summary.id === active ?
           <Workspace key={active} detail={detail} busy={jobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
-            setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}/> :
+            setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
+            openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
             <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
           : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject} all={() => navigate('Projects')} reveal={reveal} dragging={dragging} jobs={jobs}/>
           : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button></div>
               <label className="search"><Search size={18}/><input placeholder="Search projects" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}/></label>
               {filtered.length ? <ProjectRows projects={filtered} go={openProject} reveal={reveal} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query ? 'No matching projects.' : 'Import a video to create a project.'}</div>}</main>
-          : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify}
-              appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing, error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
+          : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify} bandit={bandit}
+              backToProject={returnProject ? () => openProject(returnProject) : undefined}
+              appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing || bandit.pending === 'install', error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
       </div>
     </div>
     {importing && <ImportDialog key={importing.source} request={importing} close={() => setImporting(undefined)} submit={importProject}/>}
