@@ -52,6 +52,8 @@ svg { flex-shrink: 0; }
 .system-popover progress,.batch-panel > progress { display: block; width: 100%; height: 7px; accent-color: var(--gold); }
 .system-popover progress { margin-top: 4px; }
 .system-popover progress + .system-metric { margin-top: 10px; }
+.system-gpu { margin-top: 10px; }
+.system-gpu .system-metric span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .app-content { flex: 1; min-width: 0; overflow: auto; background: radial-gradient(ellipse at 45% 12%,#fcfcfd 0%,#f8f9fb 65%,#f6f7fa 100%); }
 .home { padding: 0 clamp(19px,1.25vw,24px) 24px clamp(20px,1.7vw,29px); max-width: 1860px; margin: 0 auto; }
 .hero { display: flex; align-items: flex-start; gap: clamp(40px, 7.8vw, 130px); padding: clamp(35px,2.55vw,43px) 30px 22px; min-height: clamp(209px,15.2vw,254px); }

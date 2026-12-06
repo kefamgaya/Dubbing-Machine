@@ -73,6 +73,10 @@ export function SystemUsage() {
         <progress aria-label="CPU usage" value={cpu ?? undefined} max={100}/>
         <div className="system-metric"><span>RAM</span><strong>{ram === null || !stats ? 'Measuring…' : `${gib(stats.used_memory)} / ${gib(stats.total_memory)} GiB`}</strong></div>
         <progress aria-label="RAM usage" value={ram ?? undefined} max={100}/>
+        {stats?.gpus.length ? stats.gpus.map((gpu, index) => <div className="system-gpu" key={`${gpu.name}-${index}`}>
+          <div className="system-metric"><span title={gpu.name}>{gpu.name}</span><strong>{Math.round(gpu.percent)}%</strong></div>
+          <progress aria-label={`${gpu.name} usage`} value={gpu.percent} max={100}/>
+        </div>) : <div className="system-metric system-gpu"><span>GPU</span><strong>{stats ? 'Unavailable' : 'Measuring…'}</strong></div>}
       </>}
     </div>}
   </div>;

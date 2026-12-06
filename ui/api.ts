@@ -19,7 +19,10 @@ export interface Summary {
   progress: Progress; thumbnail: string | null; exported: boolean; updated_at: number; workflow: Mode; cost: Cost;
 }
 export interface DeletedProject { id: string; name: string }
-export interface SystemUsage { cpu_percent: number | null; used_memory: number; total_memory: number }
+export interface SystemUsage {
+  cpu_percent: number | null; used_memory: number; total_memory: number;
+  gpus: { name: string; percent: number }[];
+}
 export type BatchInput = { kind: 'files'; path: string } | { kind: 'projects'; folder: string };
 export interface BatchItem {
   name: string; project_id: string | null; status: 'pending' | 'processing' | 'complete' | 'failed'; error: string | null;
