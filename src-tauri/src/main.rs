@@ -804,6 +804,32 @@ fn open_project_video(
 ) -> Ipc<()> {
     ipc((|| {
         let source = preview_source(&library, &id, dubbed)?;
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ensure!(
+            matches!(
+                extension.as_str(),
+                "mp4"
+                    | "mov"
+                    | "mkv"
+                    | "avi"
+                    | "webm"
+                    | "m4v"
+                    | "mpg"
+                    | "mpeg"
+                    | "ts"
+                    | "mts"
+                    | "m2ts"
+                    | "ogv"
+                    | "wmv"
+                    | "3gp"
+                    | "flv"
+            ),
+            "Open this file from the project folder to choose a player"
+        );
         Ok(app
             .opener()
             .open_path(source.to_string_lossy(), None::<&str>)?)
@@ -855,7 +881,11 @@ async fn prepare_video_preview(
         let name = format!("preview-v1.{extension}");
         let proxy = cache.join(&name);
         if !proxy.is_file() {
-            let tools = ToolManager::new(&library.data).resolve(false).await?;
+            let manager = ToolManager::new(&library.data);
+            let tools = match manager.resolve(true).await {
+                Ok(tools) => tools,
+                Err(_) => manager.resolve(false).await?,
+            };
             let staging = tempfile::tempdir_in(&cache)?;
             let generated = staging.path().join(name);
             media::make_preview(&tools, &source, &generated).await?;
