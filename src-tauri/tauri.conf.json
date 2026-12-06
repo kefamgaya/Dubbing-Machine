@@ -44,6 +44,9 @@
     "resources": {
       "../LICENSE": "LICENSE"
     },
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "linux": {
       "appimage": {
         "bundleMediaFramework": true

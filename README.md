@@ -83,6 +83,8 @@ Dubbing Machine checks GitHub on launch and every four hours while open. It down
 
 The GitHub release workflow uses the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Keep the signing key backed up and use the same key for future releases, since existing apps trust the public key embedded in their build. [Tauri updater setup](https://v2.tauri.app/plugin/updater/)
 
+The GitHub macOS installers use ad hoc code signing. macOS may ask you to approve the first launch in **Privacy & Security**. [Tauri macOS signing](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)
+
 ### CLI and tests
 
 ```sh

@@ -99,6 +99,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri -- build --config src-tauri/tauri.release.conf.json --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
 
+      - name: Verify macOS app signature
+        if: github.ref_type == 'tag' && runner.os == 'macOS'
+        run: codesign --verify --deep --strict "src-tauri/target/${{ matrix.target }}/release/bundle/macos/Dubbing Machine.app"
+
       - name: Upload desktop bundle
         if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
