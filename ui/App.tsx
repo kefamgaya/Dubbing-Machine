@@ -9,7 +9,7 @@ import {
   MoreHorizontal, Play, Plus, Search, Settings2, Square, Upload, Video, X, Zap,
 } from 'lucide-react';
 import { ModelFields, recommendedModels } from './Models';
-import { api, asset, duration, title, usd, type Action, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary } from './api';
+import { api, asset, duration, title, usd, type Action, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
@@ -253,6 +253,8 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const { summary, transcript, translations, translation_ready } = detail;
   const { progress } = summary;
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
+  const wait = busy ? progress.rate_limit : null;
+  const retrySeconds = wait ? Math.max(0, Math.ceil((wait.retry_at_ms - Date.now()) / 1000)) : 0;
   const speakers = Array.from(new Set(transcript?.map(line => line.speaker)));
   return <main className="workspace">
     <button className="text-button back" onClick={back}><ArrowLeft size={17}/> Projects</button>
@@ -301,7 +303,9 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
           <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={!!busy} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
           <ModeSwitch mode={summary.workflow} change={setMode} disabled={!!busy}/>
           <div className="workflow-status" role="status">
-            {busy && <LoaderCircle className="spin" size={17}/>}<span>{title[progress.stage]}{busy && progress.total > 0 && ` · ${percent}%`}</span>
+            {busy && <LoaderCircle className="spin" size={17}/>}<span>{wait
+              ? `${wait.provider === 'gemini' ? 'Gemini' : 'OpenRouter'} rate limit · Retry ${wait.attempt}/${wait.max_retries}${retrySeconds ? ` in ${retrySeconds}s` : ' now'}`
+              : `${title[progress.stage]}${busy && progress.total > 0 ? ` · ${percent}%` : ''}`}</span>
           </div>
           {busy && <span className="thin-progress"><i style={{ width: `${percent}%` }}/></span>}
           {progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
@@ -325,9 +329,15 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   </main>;
 }
 
-function ConfigPage({ page, preferences, onSave, openKeys, notify }: {
+type AppUpdateControl = {
+  result?: UpdateStatus; checking: boolean; installing: boolean; processing: boolean; error: string;
+  check: () => void; install: () => void;
+};
+
+function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate }: {
   page: 'Voices' | 'Presets' | 'Settings'; preferences: Preferences;
   onSave: (value: Preferences) => Promise<void>; openKeys: () => void; notify: (message: string) => void;
+  appUpdate: AppUpdateControl;
 }) {
   const [draft, setDraft] = useState(preferences);
   const [busy, setBusy] = useState(false);
@@ -371,7 +381,19 @@ function ConfigPage({ page, preferences, onSave, openKeys, notify }: {
       <button className="button secondary" onClick={openKeys}><Crown size={18}/> Manage API keys</button>
       <button className="button secondary" onClick={() => void api.reveal().catch(error => notify(String(error)))}><FolderOpen size={18}/> Show project library</button>
       <button className="button secondary" disabled={!!systemTask} onClick={() => void system('tools', api.tools, () => 'FFmpeg and FFprobe are ready.')}><ArrowDownToLine size={18}/> {systemTask === 'tools' ? 'Checking media tools…' : 'Update FFmpeg and FFprobe'}</button>
-      <button className="button secondary" disabled={!!systemTask} onClick={() => void system('app', () => api.update(true), value => value === 'disabled' ? 'This build has no signed desktop release feed configured.' : value === 'current' ? 'Dubbing Machine is up to date.' : `Update ${value.split(':')[1]} downloaded. Reopen Dubbing Machine to use it.`)}><Zap size={17}/> {systemTask === 'app' ? 'Checking application…' : 'Check for app updates'}</button>
+    </section>}
+    {page === 'Settings' && <section className="workspace-card preferences settings-card system-controls">
+      <div className="card-title"><h2>App updates</h2></div>
+      <p role="status">{appUpdate.result?.status === 'ready'
+        ? `Version ${appUpdate.result.version} is ready to install.${appUpdate.processing ? ' Wait for processing to finish before restarting.' : ''}`
+        : appUpdate.result?.status === 'current' ? 'Dubbing Machine is up to date.'
+        : 'Updates download automatically. Install when you’re ready to restart.'}</p>
+      {appUpdate.error && <div className="error" role="alert">{appUpdate.error}</div>}
+      {appUpdate.result?.status === 'ready' ? <button className="button primary" disabled={appUpdate.processing || appUpdate.installing} onClick={appUpdate.install}>
+        <Zap size={17}/> {appUpdate.installing ? 'Installing update…' : 'Install and restart'}
+      </button> : <button className="button secondary" disabled={appUpdate.checking || appUpdate.installing} onClick={appUpdate.check}>
+        {appUpdate.checking ? <LoaderCircle className="spin" size={17}/> : <ArrowDownToLine size={17}/>} {appUpdate.checking ? 'Checking and downloading…' : 'Check for updates'}
+      </button>}
     </section>}
   </main>;
 }
@@ -390,10 +412,47 @@ export function App() {
   const [dragging, setDragging] = useState(false);
   const [query, setQuery] = useState('');
   const [message, setMessage] = useState('');
+  const [updateResult, setUpdateResult] = useState<UpdateStatus>();
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const checkingRef = useRef(false);
+  const announcedVersion = useRef<string | undefined>(undefined);
   const activeRef = useRef<string | undefined>(undefined);
   const pollBusy = Object.keys(jobs).length > 0;
 
   const notify = useCallback((value: string) => setMessage(value), []);
+  const checkAppUpdate = useCallback(async (manual = false) => {
+    if (checkingRef.current) return;
+    checkingRef.current = true;
+    setCheckingUpdate(true);
+    setUpdateError('');
+    try {
+      const result = await api.stageUpdate();
+      setUpdateResult(result);
+      if (result.status === 'ready' && announcedVersion.current !== result.version) {
+        announcedVersion.current = result.version;
+        notify(`Dubbing Machine ${result.version} is ready. Install it in Settings.`);
+      }
+    } catch (error) {
+      if (manual) setUpdateError(String(error));
+    } finally {
+      checkingRef.current = false;
+      setCheckingUpdate(false);
+    }
+  }, [notify]);
+
+  async function installAppUpdate() {
+    setInstallingUpdate(true);
+    setUpdateError('');
+    try {
+      await api.installUpdate();
+    } catch (error) {
+      setUpdateError(String(error));
+      setUpdateResult(undefined);
+      setInstallingUpdate(false);
+    }
+  }
   const updateList = useCallback(async () => {
     setProjects(await api.list());
   }, []);
@@ -408,10 +467,14 @@ export function App() {
     if (!isTauri()) return;
     void updateList().catch(error => notify(String(error)));
     void api.preferences().then(setPreferences).catch(error => notify(String(error)));
-    void api.update(false).then(value => {
-      if (value.startsWith('available:')) notify(`Dubbing Machine ${value.split(':')[1]} is available in Settings.`);
-    }).catch(() => {});
   }, [notify, updateList]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    void checkAppUpdate();
+    const timer = window.setInterval(() => void checkAppUpdate(), 4 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [checkAppUpdate]);
 
   useEffect(() => {
     if (!pollBusy) return;
@@ -516,7 +579,8 @@ export function App() {
           : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button></div>
               <label className="search"><Search size={18}/><input placeholder="Search projects" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}/></label>
               {filtered.length ? <ProjectRows projects={filtered} go={openProject} reveal={reveal} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query ? 'No matching projects.' : 'Import a video to create a project.'}</div>}</main>
-          : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify}/>}
+          : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify}
+              appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing, error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
       </div>
     </div>
     {importing && <ImportDialog key={importing.source} request={importing} close={() => setImporting(undefined)} submit={importProject}/>}

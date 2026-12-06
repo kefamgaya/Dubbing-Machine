@@ -130,7 +130,7 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let cloud = CloudInference::new(&settings, offline)?;
+            let cloud = CloudInference::new(&settings, offline)?.with_retry_progress(&project);
             let result = pipeline::run(&project, &settings, &cloud, mode, media.as_ref()).await;
             let status = print_status(&project);
             result?;

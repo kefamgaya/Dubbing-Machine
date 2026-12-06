@@ -2,12 +2,14 @@ use crate::{
     cost::CostStage,
     media::{self, Clip},
     project::{self, Progress, Project, Segment, Speakers, Stage, TranslatedSegment, Translation},
-    providers::{Inference, InferenceEngine, ResponseError, Settings, Speech, Usage, Utterance},
+    providers::{
+        Inference, InferenceEngine, Provider, ResponseError, Settings, Speech, Usage, Utterance,
+    },
     storage,
     tools::MediaTools,
 };
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -81,9 +83,22 @@ pub async fn render(path: &Path, media_tools: &MediaTools) -> Result<()> {
     job.finish(result)
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct SpeechResume {
+    pending: bool,
+    clips: BTreeMap<u32, SpeechClip>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpeechClip {
+    input: String,
+    cache: String,
+}
+
 struct Job<'a> {
     path: &'a Path,
     progress: Progress,
+    legacy_speech_resume: bool,
     usage: BTreeMap<String, Usage>,
     tools: Option<&'a MediaTools>,
 }
@@ -93,10 +108,12 @@ impl<'a> Job<'a> {
         for directory in ["audio/generated", ".work", "subtitles", "exports"] {
             fs::create_dir_all(path.join(directory))?;
         }
+        let progress: Progress = storage::load_or_default(&path.join("progress.json"))?;
         Ok(Self {
             path,
             tools,
-            progress: storage::load_or_default(&path.join("progress.json"))?,
+            legacy_speech_resume: progress.stage == Stage::Synthesizing,
+            progress,
             usage: storage::load_or_default(&path.join("usage.json"))?,
         })
     }
@@ -287,10 +304,13 @@ impl<'a> Job<'a> {
                 })
             {
                 let key = fingerprint(&(
-                    "translation-request",
+                    match settings.translation_provider {
+                        Provider::Gemini => "translation-gemini",
+                        Provider::OpenRouter => "translation-request",
+                    },
                     segment.id,
                     &source,
-                    &settings.translation_model,
+                    settings.translation_model(),
                 ))?;
                 let cache = self.path.join(".work").join(format!("{key}.json"));
                 let reply: Inference<String> = if cache.try_exists()? {
@@ -345,11 +365,21 @@ impl<'a> Job<'a> {
     ) -> Result<()> {
         let speakers: Speakers = storage::load_or_default(&self.path.join("speakers.json"))?;
         let casting = crate::voice::assign(transcript, &speakers, &settings.default_voice);
+        let work = self.path.join(".work");
+        let progress_path = work.join("speech-resume.json");
+        let mut resume: SpeechResume = storage::load_or_default(&progress_path)?;
+        let allow_legacy_resume = self.legacy_speech_resume && !progress_path.try_exists()?;
+        if !resume.pending {
+            resume.clips.clear();
+            resume.pending = true;
+            storage::save(&progress_path, &resume)?;
+        }
         self.checkpoint(Stage::Synthesizing, 0, transcript.len())?;
         for (index, segment) in transcript.iter().enumerate() {
             let voice = &casting[&segment.speaker].voice;
             let text = translated_text(translation, segment)?;
-            let key = fingerprint(&(
+            let input = fingerprint(&(segment.id, text, voice, &project.target_language))?;
+            let legacy = fingerprint(&(
                 "speech-v1",
                 segment.id,
                 text,
@@ -357,12 +387,31 @@ impl<'a> Job<'a> {
                 &project.target_language,
                 &settings.speech_model,
             ))?;
-            let wav = self.path.join(".work").join(format!("{key}.wav"));
+            let selected_key = match settings.speech_provider {
+                Provider::Gemini => legacy.clone(),
+                Provider::OpenRouter => {
+                    fingerprint(&("speech-openrouter-v1", &input, settings.speech_model()))?
+                }
+            };
+            let mut key = selected_key;
+            if let Some(saved) = resume.clips.get(&segment.id)
+                && saved.input == input
+                && saved.cache.len() == 64
+                && saved.cache.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && work.join(format!("{}.wav", saved.cache)).try_exists()?
+            {
+                key = saved.cache.clone();
+            } else if allow_legacy_resume && work.join(format!("{legacy}.wav")).try_exists()? {
+                key = legacy;
+            }
+            let wav = work.join(format!("{key}.wav"));
             if !wav.try_exists()? {
-                let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
+                let scratch = tempfile::tempdir_in(&work)?;
                 let pending = scratch.path().join("speech.wav");
                 let response = inference.speak(text, &project.target_language, voice).await;
-                let reply = self.record_response(&key, CostStage::Dubbing, response)?;
+                let reply = self
+                    .record_response(&key, CostStage::Dubbing, response)
+                    .with_context(|| format!("Generate speech for segment {}", segment.id))?;
                 match reply.data {
                     Speech::Wav(bytes) => {
                         storage::atomic_write(&pending, |file| Ok(file.write_all(&bytes)?))?
@@ -376,9 +425,15 @@ impl<'a> Job<'a> {
                 );
                 storage::copy(&pending, &wav)?;
             }
+            resume
+                .clips
+                .insert(segment.id, SpeechClip { input, cache: key });
+            storage::save(&progress_path, &resume)?;
             storage::copy(&wav, &self.generated_audio(segment.id))?;
             self.checkpoint(Stage::Synthesizing, index + 1, transcript.len())?;
         }
+        resume.pending = false;
+        storage::save(&progress_path, &resume)?;
         Ok(())
     }
 
@@ -482,6 +537,7 @@ impl<'a> Job<'a> {
             completed,
             total,
             last_error: None,
+            rate_limit: None,
         };
         storage::save(&self.path.join("progress.json"), &self.progress)
     }

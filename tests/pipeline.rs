@@ -18,6 +18,7 @@ struct Fixture {
     transcriptions: Cell<usize>,
     translations: Cell<usize>,
     speech: Cell<usize>,
+    fail_speech_at: Cell<Option<usize>>,
     voice_names: RefCell<Vec<String>>,
 }
 
@@ -92,7 +93,11 @@ impl InferenceEngine for Fixture {
     }
 
     async fn speak(&self, _: &str, _: &str, voice: &str) -> Result<Inference<Speech>> {
-        self.speech.set(self.speech.get() + 1);
+        let call = self.speech.get() + 1;
+        self.speech.set(call);
+        if self.fail_speech_at.get() == Some(call) {
+            bail!("Gemini returned HTTP 429");
+        }
         self.voice_names.borrow_mut().push(voice.into());
         let bytes = (0..24_000)
             .flat_map(|i| (if i % 100 < 50 { 3500_i16 } else { -3500 }).to_le_bytes())
@@ -325,6 +330,46 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
     assert_eq!(inference.speech.get(), 4);
     let priced = dubbing_machine::cost::report(&portable)?;
     assert!((priced.total_api_cost_usd.unwrap() - 0.043).abs() < 1e-12);
+
+    let interrupted = project::import(
+        &media,
+        data.path(),
+        "Interrupted",
+        &video,
+        "English",
+        "Swahili",
+    )
+    .await?;
+    inference.fail_speech_at.set(Some(6));
+    let error = pipeline::run(
+        &interrupted,
+        &changed,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("HTTP 429"));
+    let status: Progress = storage::load(&interrupted.join("progress.json"))?;
+    assert_eq!(status.stage, Stage::Synthesizing);
+    assert_eq!(status.completed, 1);
+
+    let alternate = Settings {
+        speech_provider: Provider::OpenRouter,
+        ..changed
+    };
+    pipeline::run(
+        &interrupted,
+        &alternate,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await?;
+    assert_eq!(inference.speech.get(), 7);
+    assert_eq!(&inference.voice_names.borrow()[4..], ["Puck", "Aoede"]);
+    assert!(interrupted.join("exports/dubbed.mp4").is_file());
     Ok(())
 }
 

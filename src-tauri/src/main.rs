@@ -21,7 +21,8 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_updater::UpdaterExt;
+mod app_updates;
+use app_updates::{AppUpdates, allow_work};
 
 type Ipc<T> = std::result::Result<T, String>;
 
@@ -108,12 +109,23 @@ struct ProjectPreferences {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
 struct ModelConfig {
     transcription_provider: Provider,
     gemini_transcription_model: String,
     openrouter_transcription_model: String,
+    translation_provider: Provider,
+    gemini_translation_model: String,
     translation_model: String,
+    speech_provider: Provider,
     speech_model: String,
+    openrouter_speech_model: String,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self::from_settings(&Settings::default())
+    }
 }
 
 impl ModelConfig {
@@ -122,8 +134,12 @@ impl ModelConfig {
             transcription_provider: settings.transcription_provider,
             gemini_transcription_model: settings.gemini_transcription_model.clone(),
             openrouter_transcription_model: settings.openrouter_transcription_model.clone(),
+            translation_provider: settings.translation_provider,
+            gemini_translation_model: settings.gemini_translation_model.clone(),
             translation_model: settings.translation_model.clone(),
+            speech_provider: settings.speech_provider,
             speech_model: settings.speech_model.clone(),
+            openrouter_speech_model: settings.openrouter_speech_model.clone(),
         }
     }
 
@@ -143,19 +159,43 @@ impl ModelConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:".contains(&byte))
         };
-        ensure!(
-            gemini(&self.gemini_transcription_model) && gemini(&self.speech_model),
-            "Gemini model IDs may contain letters, numbers, dots, dashes and underscores"
-        );
-        ensure!(
-            router(&self.openrouter_transcription_model) && router(&self.translation_model),
-            "Enter OpenRouter model IDs in provider/model format"
-        );
+        for (provider, gemini_model, router_model) in [
+            (
+                self.transcription_provider,
+                &self.gemini_transcription_model,
+                &self.openrouter_transcription_model,
+            ),
+            (
+                self.translation_provider,
+                &self.gemini_translation_model,
+                &self.translation_model,
+            ),
+            (
+                self.speech_provider,
+                &self.speech_model,
+                &self.openrouter_speech_model,
+            ),
+        ] {
+            match provider {
+                Provider::Gemini => ensure!(
+                    gemini(gemini_model),
+                    "Gemini model IDs may contain letters, numbers, dots, dashes and underscores"
+                ),
+                Provider::OpenRouter => ensure!(
+                    router(router_model),
+                    "Enter OpenRouter model IDs in provider/model format"
+                ),
+            }
+        }
         settings.transcription_provider = self.transcription_provider;
         settings.gemini_transcription_model = self.gemini_transcription_model;
         settings.openrouter_transcription_model = self.openrouter_transcription_model;
+        settings.translation_provider = self.translation_provider;
+        settings.gemini_translation_model = self.gemini_translation_model;
         settings.translation_model = self.translation_model;
+        settings.speech_provider = self.speech_provider;
         settings.speech_model = self.speech_model;
+        settings.openrouter_speech_model = self.openrouter_speech_model;
         Ok(())
     }
 }
@@ -326,9 +366,11 @@ struct ImportRequest {
 async fn import_video(
     app: AppHandle,
     library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
     request: ImportRequest,
 ) -> Ipc<Detail> {
     ipc(async {
+        let _work = allow_work(&updates)?;
         let source = PathBuf::from(request.source);
         ensure!(
             source.is_absolute() && source.is_file(),
@@ -386,11 +428,13 @@ enum Action {
 async fn process_project(
     app: AppHandle,
     library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
     id: String,
     action: Action,
     refresh: bool,
 ) -> Ipc<Detail> {
     ipc(async {
+        let _work = allow_work(&updates)?;
         let path = library.project(&id)?;
         let manager = ToolManager::new(&library.data);
         if matches!(action, Action::Render) {
@@ -414,7 +458,7 @@ async fn process_project(
             if let Some(models) = prefs.models {
                 models.apply(&mut settings)?;
             }
-            let provider = CloudInference::new(&settings, false)?;
+            let provider = CloudInference::new(&settings, false)?.with_retry_progress(&path);
             pipeline::run_with_refresh(
                 &path,
                 &settings,
@@ -520,6 +564,7 @@ fn save_line(
                 completed: segments.len(),
                 total: segments.len(),
                 last_error: None,
+                rate_limit: None,
             },
         )?;
         detail(&app, &library, &path)
@@ -569,6 +614,7 @@ fn set_speaker(
                 completed: segments.len(),
                 total: segments.len(),
                 last_error: None,
+                rate_limit: None,
             },
         )?;
         detail(&app, &library, &path)
@@ -652,7 +698,13 @@ fn reveal_project(app: AppHandle, library: State<'_, Library>, id: Option<String
 }
 
 #[tauri::command]
-async fn export_copy(library: State<'_, Library>, id: String, destination: String) -> Ipc<()> {
+async fn export_copy(
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    id: String,
+    destination: String,
+) -> Ipc<()> {
+    let _work = ipc(allow_work(&updates))?;
     let folder = library.project(&id).map_err(|error| error.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         ipc((|| {
@@ -684,38 +736,11 @@ async fn export_copy(library: State<'_, Library>, id: String, destination: Strin
 }
 
 #[tauri::command]
-async fn update_tools(library: State<'_, Library>) -> Ipc<String> {
+async fn update_tools(library: State<'_, Library>, updates: State<'_, AppUpdates>) -> Ipc<String> {
     ipc(async {
+        let _work = allow_work(&updates)?;
         let tools = ToolManager::new(&library.data).update(true).await?;
         Ok(tools.ffmpeg.to_string_lossy().into_owned())
-    }
-    .await)
-}
-
-#[tauri::command]
-async fn app_update(app: AppHandle, install: bool) -> Ipc<String> {
-    ipc(async {
-        let (Some(endpoint), Some(key)) = (
-            option_env!("DUBBING_MACHINE_TAURI_FEED"),
-            option_env!("DUBBING_MACHINE_TAURI_PUBLIC_KEY"),
-        ) else {
-            return Ok("disabled".into());
-        };
-        let update = app
-            .updater_builder()
-            .pubkey(key)
-            .endpoints(vec![endpoint.parse()?])?
-            .build()?
-            .check()
-            .await?;
-        let Some(update) = update else {
-            return Ok("current".into());
-        };
-        if install {
-            update.download_and_install(|_, _| {}, || {}).await?;
-            return Ok(format!("installed:{}", update.version));
-        }
-        Ok(format!("available:{}", update.version))
     }
     .await)
 }
@@ -725,6 +750,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(AppUpdates::default())
         .setup(|app| {
             app.manage(Library::new()?);
             Ok(())
@@ -745,7 +771,8 @@ fn main() {
             reveal_project,
             export_copy,
             update_tools,
-            app_update
+            app_updates::stage_app_update,
+            app_updates::install_app_update
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Dubbing Machine");

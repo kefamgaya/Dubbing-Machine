@@ -57,6 +57,8 @@ pub struct Progress {
     pub completed: usize,
     pub total: usize,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub rate_limit: Option<crate::rate_limit::Wait>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

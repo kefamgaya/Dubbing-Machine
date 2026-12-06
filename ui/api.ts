@@ -4,7 +4,10 @@ export type Mode = 'automatic' | 'manual';
 export type Provider = 'gemini' | 'open_router';
 export type Action = 'automatic' | 'transcribe' | 'translate' | 'dub' | 'render';
 export type Stage = 'imported' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'rendering' | 'complete';
-export interface Progress { stage: Stage; completed: number; total: number; last_error: string | null }
+export interface Progress {
+  stage: Stage; completed: number; total: number; last_error: string | null;
+  rate_limit: { provider: Provider; retry_at_ms: number; attempt: number; max_retries: number } | null;
+}
 export interface StageCost { requests: number; reported_usd: number; estimated_usd: number; unknown_requests: number }
 export interface Cost {
   total_api_cost_usd: number | null; recorded_subtotal_usd: number; reported_usd: number;
@@ -19,8 +22,12 @@ export interface ModelConfig {
   transcription_provider: Provider;
   gemini_transcription_model: string;
   openrouter_transcription_model: string;
+  translation_provider: Provider;
+  gemini_translation_model: string;
   translation_model: string;
+  speech_provider: Provider;
   speech_model: string;
+  openrouter_speech_model: string;
 }
 export interface VoiceMatch {
   voice: string;
@@ -34,6 +41,7 @@ export interface Detail {
   voices: Record<string, VoiceMatch>; default_voice: string; models: ModelConfig; model_override: boolean;
 }
 export interface Preferences { source: string; target: string; workflow: Mode; default_voice: string; models: ModelConfig }
+export type UpdateStatus = { status: 'current' } | { status: 'ready'; version: string };
 export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode }
 
 export const api = {
@@ -52,7 +60,8 @@ export const api = {
   reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
   export: (id: string, destination: string) => invoke<void>('export_copy', { id, destination }),
   tools: () => invoke<string>('update_tools'),
-  update: (install: boolean) => invoke<string>('app_update', { install }),
+  stageUpdate: () => invoke<UpdateStatus>('stage_app_update'),
+  installUpdate: () => invoke<void>('install_app_update'),
 };
 
 export const title: Record<Stage, string> = {

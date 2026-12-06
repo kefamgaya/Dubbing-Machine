@@ -24,24 +24,28 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundle: nsis
             package: nsis/*.exe
+            updater: nsis/*.exe.sig
             artifact: windows-x64
           - name: macOS Apple Silicon
             runner: macos-15
             target: aarch64-apple-darwin
-            bundle: dmg
+            bundle: app,dmg
             package: dmg/*.dmg
+            updater: macos/*.app.tar.gz*
             artifact: macos-arm64
           - name: macOS Intel
             runner: macos-15-intel
             target: x86_64-apple-darwin
-            bundle: dmg
+            bundle: app,dmg
             package: dmg/*.dmg
+            updater: macos/*.app.tar.gz*
             artifact: macos-x64
           - name: Linux x64 AppImage
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundle: appimage
             package: appimage/*.AppImage
+            updater: appimage/*.AppImage.sig
             artifact: linux-x64
 
     env:
@@ -78,14 +82,73 @@ jobs:
         run: npm ci
 
       - name: Build desktop bundle
+        if: github.ref_type != 'tag'
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
 
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        run: node .github/scripts/check-release-version.cjs
+
+      - name: Build signed desktop update
+        if: github.ref_type == 'tag'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri -- build --config src-tauri/tauri.release.conf.json --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} -- --locked
+
       - name: Upload desktop bundle
+        if: github.ref_type != 'tag'
         uses: actions/upload-artifact@v7
         with:
           name: dubbing-machine-${{ matrix.artifact }}
           path: src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.package }}
           if-no-files-found: error
           compression-level: 0
+
+      - name: Upload installers and updater artifacts
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dubbing-machine-${{ matrix.artifact }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.package }}
+            src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.updater }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: dubbing-machine-release-${{ github.ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dubbing-machine-*
+          path: bundles
+      - name: Prepare update manifest and release assets
+        run: python3 .github/scripts/prepare-release.py bundles release
+      - name: Publish complete GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != "true" ]; then
+              echo "Release $GITHUB_REF_NAME is already published."
+              exit 0
+            fi
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag \
+              --title "Dubbing Machine $GITHUB_REF_NAME" --generate-notes
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -101,7 +101,7 @@ pub(crate) fn estimate_gemini(
     let input_rate = price(Some(rates.input_per_million_usd))?;
     let output_rate = price(Some(rates.output_per_million_usd))?;
     let (input, output, cached) = match stage {
-        CostStage::Transcription => (
+        CostStage::Transcription | CostStage::Translation => (
             metrics["promptTokenCount"].as_u64()?,
             metrics["candidatesTokenCount"]
                 .as_u64()?

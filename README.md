@@ -42,7 +42,9 @@ During transcription, AI suggests a Gemini voice for each detected speaker using
 | Translation | Gemini 4 Neon | OpenRouter |
 | Speech generation | Gemini 3.8 Flash TTS | Gemini |
 
-Change the defaults in **Settings**, or open **Models** in a project to override them for that video. Transcription also supports OpenRouter. Speaker labels are scoped to each audio chunk, so long recordings may need a manual voice adjustment to keep a recurring speaker consistent.
+Choose Gemini or OpenRouter and a model independently for each task in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. Speaker labels are scoped to each audio chunk, so long recordings may need a manual voice adjustment to keep a recurring speaker consistent.
+
+When a provider returns HTTP 429, Dubbing Machine shows the retry countdown and retries the current request up to three times. If the quota is exhausted or the provider requests a longer wait, you can resume later or switch providers in the project's **Models** panel. For voice generation, resuming keeps previously saved clips and sends only the remaining lines to the new provider.
 
 ### Costs and local storage
 
@@ -73,9 +75,13 @@ The packages are written under `src-tauri/target/release/bundle/`. Passing `--ta
 
 ### Build automation
 
-[Build desktop apps](.github/workflows/build-desktop.yml) runs on pull requests, pushes to `main` or `master`, version tags matching `v*`, and manual dispatch. It builds Windows x64, both macOS architectures, and Linux x64 on native GitHub runners and uploads one downloadable artifact per target. The workflow uploads artifacts to the run without publishing a GitHub Release.
+[Build desktop apps](.github/workflows/build-desktop.yml) builds Windows x64, both macOS architectures, and Linux x64 on native GitHub runners. Pull requests and branch builds upload installer artifacts to the workflow. A stable version tag matching the app version in `src-tauri/tauri.conf.json` builds signed updater packages and publishes a GitHub Release after all four builds succeed.
 
-Signed desktop updates use Tauri installer update artifacts. To enable them in a distribution build, set `DUBBING_MACHINE_TAURI_FEED` to your HTTPS update feed and `DUBBING_MACHINE_TAURI_PUBLIC_KEY` to its public verification key. [Tauri updater setup](https://v2.tauri.app/plugin/updater/)
+### Automatic app updates
+
+Dubbing Machine checks GitHub on launch and every four hours while open. It downloads and verifies updates in the background. Open **Settings → App updates** to check manually or choose **Install and restart** after processing finishes. Users on v0.2.0 need to install v0.2.1 manually once to receive future updates.
+
+The GitHub release workflow uses the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Keep the signing key backed up and use the same key for future releases, since existing apps trust the public key embedded in their build. [Tauri updater setup](https://v2.tauri.app/plugin/updater/)
 
 ### CLI and tests
 
