@@ -1,0 +1,752 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result, ensure};
+use dubbing_machine::{
+    cost::{self, CostReport},
+    media,
+    pipeline::{self, ManualStage, RunMode, Through},
+    project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
+    providers::{CloudInference, Provider, Settings, Workflow},
+    storage,
+    tools::ToolManager,
+    updates,
+    voice::{self, VoiceMatch},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
+
+type Ipc<T> = std::result::Result<T, String>;
+
+struct Library {
+    root: PathBuf,
+    data: PathBuf,
+}
+
+impl Library {
+    fn new() -> Result<Self> {
+        let data = updates::data_directory()?;
+        let root = env::var_os("DUBBING_MACHINE_PROJECT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dirs_path(&data));
+        ensure!(
+            root.is_absolute(),
+            "Project library must use an absolute path"
+        );
+        fs::create_dir_all(root.join("projects"))?;
+        fs::create_dir_all(root.join("presets"))?;
+        Ok(Self {
+            root: root.canonicalize()?,
+            data,
+        })
+    }
+
+    fn project(&self, id: &str) -> Result<PathBuf> {
+        let path = Path::new(id);
+        ensure!(
+            matches!(
+                (path.components().next(), path.components().count()),
+                (Some(Component::Normal(_)), 1)
+            ),
+            "Invalid project ID"
+        );
+        let root = self.root.join("projects").canonicalize()?;
+        let result = root.join(path).canonicalize()?;
+        ensure!(
+            result.parent() == Some(root.as_path()),
+            "Project is outside the library"
+        );
+        Ok(result)
+    }
+
+    fn settings(&self) -> Result<Settings> {
+        storage::load_or_default(&self.root.join("settings.json"))
+    }
+
+    fn defaults(&self) -> Result<ImportDefaults> {
+        storage::load_or_default(&self.root.join("presets/translation.json"))
+    }
+}
+
+fn dirs_path(data: &Path) -> PathBuf {
+    dirs::document_dir()
+        .unwrap_or_else(|| data.to_owned())
+        .join("Dubbing Machine")
+}
+
+fn ipc<T>(result: Result<T>) -> Ipc<T> {
+    result.map_err(|error| format!("{error:#}"))
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+struct ImportDefaults {
+    source: String,
+    target: String,
+}
+
+impl Default for ImportDefaults {
+    fn default() -> Self {
+        Self {
+            source: "auto".into(),
+            target: "Swahili".into(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ProjectPreferences {
+    workflow: Option<Workflow>,
+    models: Option<ModelConfig>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ModelConfig {
+    transcription_provider: Provider,
+    gemini_transcription_model: String,
+    openrouter_transcription_model: String,
+    translation_model: String,
+    speech_model: String,
+}
+
+impl ModelConfig {
+    fn from_settings(settings: &Settings) -> Self {
+        Self {
+            transcription_provider: settings.transcription_provider,
+            gemini_transcription_model: settings.gemini_transcription_model.clone(),
+            openrouter_transcription_model: settings.openrouter_transcription_model.clone(),
+            translation_model: settings.translation_model.clone(),
+            speech_model: settings.speech_model.clone(),
+        }
+    }
+
+    fn apply(self, settings: &mut Settings) -> Result<()> {
+        let gemini = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 100
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        };
+        let router = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 140
+                && value.contains('/')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:".contains(&byte))
+        };
+        ensure!(
+            gemini(&self.gemini_transcription_model) && gemini(&self.speech_model),
+            "Gemini model IDs may contain letters, numbers, dots, dashes and underscores"
+        );
+        ensure!(
+            router(&self.openrouter_transcription_model) && router(&self.translation_model),
+            "Enter OpenRouter model IDs in provider/model format"
+        );
+        settings.transcription_provider = self.transcription_provider;
+        settings.gemini_transcription_model = self.gemini_transcription_model;
+        settings.openrouter_transcription_model = self.openrouter_transcription_model;
+        settings.translation_model = self.translation_model;
+        settings.speech_model = self.speech_model;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Summary {
+    id: String,
+    name: String,
+    duration_ms: u64,
+    source_language: String,
+    target_language: String,
+    progress: Progress,
+    thumbnail: Option<String>,
+    exported: bool,
+    updated_at: u64,
+    workflow: Workflow,
+    cost: CostReport,
+}
+
+#[derive(Serialize)]
+struct Detail {
+    summary: Summary,
+    original: String,
+    export: Option<String>,
+    transcript: Option<Vec<Segment>>,
+    translations: BTreeMap<u32, String>,
+    translation_ready: bool,
+    voices: BTreeMap<String, VoiceMatch>,
+    default_voice: String,
+    models: ModelConfig,
+    model_override: bool,
+}
+
+fn file_asset(app: &AppHandle, path: &Path) -> Result<Option<String>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let source = path.canonicalize()?;
+    ensure!(
+        source == path,
+        "Media file must be within its project folder"
+    );
+    app.asset_protocol_scope().allow_file(&source)?;
+    Ok(Some(source.to_string_lossy().into_owned()))
+}
+
+fn summary(app: &AppHandle, library: &Library, path: &Path, project: &Project) -> Result<Summary> {
+    let progress_path = path.join("progress.json");
+    let progress = storage::load_or_default(&progress_path)?;
+    let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
+    let workflow = match prefs.workflow {
+        Some(mode) => mode,
+        None => library.settings()?.workflow,
+    };
+    let updated_at = fs::metadata(progress_path)
+        .or_else(|_| fs::metadata(path.join("project.json")))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |value| value.as_secs());
+    Ok(Summary {
+        id: path
+            .file_name()
+            .context("Missing project ID")?
+            .to_string_lossy()
+            .into_owned(),
+        name: project.name.clone(),
+        duration_ms: project.duration_ms,
+        source_language: project.source_language.clone(),
+        target_language: project.target_language.clone(),
+        progress,
+        thumbnail: file_asset(app, &path.join("thumbnail.jpg"))?,
+        exported: path.join("exports/dubbed.mp4").is_file(),
+        updated_at,
+        workflow,
+        cost: cost::report(path)?,
+    })
+}
+
+fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
+    let project = project::open(path)?;
+    let transcript =
+        if path.join("transcript.json").is_file() || path.join("transcript.json.bak").is_file() {
+            let mut segments: Vec<Segment> = storage::load(&path.join("transcript.json"))?;
+            project::validate_transcript(&mut segments, project.duration_ms)?;
+            Some(segments)
+        } else {
+            None
+        };
+    let translated: Translation = storage::load_or_default(&path.join("translation.json"))?;
+    let translation_ready = transcript.as_ref().is_some_and(|segments| {
+        segments.iter().all(|segment| {
+            translated.segments.get(&segment.id).is_some_and(|entry| {
+                !entry.text.trim().is_empty()
+                    && pipeline::translation_source(&project, segment)
+                        .is_ok_and(|source| source == entry.source_fingerprint)
+            })
+        })
+    });
+    let speakers: Speakers = storage::load_or_default(&path.join("speakers.json"))?;
+    let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
+    let settings = library.settings()?;
+    let model_override = prefs.models.is_some();
+    let models = prefs
+        .models
+        .unwrap_or_else(|| ModelConfig::from_settings(&settings));
+    let casting = voice::assign(
+        transcript.as_deref().unwrap_or_default(),
+        &speakers,
+        &settings.default_voice,
+    );
+    Ok(Detail {
+        summary: summary(app, library, path, &project)?,
+        original: file_asset(app, &path.join(&project.original))?
+            .context("Original video file is missing")?,
+        export: file_asset(app, &path.join("exports/dubbed.mp4"))?,
+        transcript,
+        translation_ready,
+        translations: translated
+            .segments
+            .into_iter()
+            .map(|(id, entry)| (id, entry.text))
+            .collect(),
+        voices: casting,
+        default_voice: settings.default_voice,
+        models,
+        model_override,
+    })
+}
+
+#[tauri::command]
+fn list_projects(app: AppHandle, library: State<'_, Library>) -> Ipc<Vec<Summary>> {
+    ipc((|| {
+        let mut projects = Vec::new();
+        for entry in fs::read_dir(library.root.join("projects"))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with('.')
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(project) = project::open(&path) {
+                projects.push(summary(&app, &library, &path, &project)?);
+            }
+        }
+        projects.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
+        Ok(projects)
+    })())
+}
+
+#[tauri::command]
+fn get_project(app: AppHandle, library: State<'_, Library>, id: String) -> Ipc<Detail> {
+    ipc(library
+        .project(&id)
+        .and_then(|path| detail(&app, &library, &path)))
+}
+
+#[derive(Deserialize)]
+struct ImportRequest {
+    source: String,
+    name: String,
+    source_language: String,
+    target_language: String,
+    workflow: Workflow,
+}
+
+#[tauri::command]
+async fn import_video(
+    app: AppHandle,
+    library: State<'_, Library>,
+    request: ImportRequest,
+) -> Ipc<Detail> {
+    ipc(async {
+        let source = PathBuf::from(request.source);
+        ensure!(
+            source.is_absolute() && source.is_file(),
+            "Choose a local video file"
+        );
+        let tools = ToolManager::new(&library.data).resolve(false).await?;
+        let path = project::import(
+            &tools,
+            &library.root,
+            request.name.trim(),
+            &source,
+            request.source_language.trim(),
+            request.target_language.trim(),
+        )
+        .await?;
+        storage::save(
+            &path.join("desktop.json"),
+            &ProjectPreferences {
+                workflow: Some(request.workflow),
+                models: None,
+            },
+        )?;
+        let project = project::open(&path)?;
+        let image = path.join("thumbnail.jpg");
+        if let Ok(staging) = tempfile::tempdir_in(&path) {
+            let temporary = staging.path().join("thumbnail.jpg");
+            if media::thumbnail(
+                &tools,
+                &path.join(&project.original),
+                &temporary,
+                project.duration_ms,
+            )
+            .await
+            .is_ok()
+            {
+                let _ = storage::copy(&temporary, &image);
+            }
+        }
+        detail(&app, &library, &path)
+    }
+    .await)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Automatic,
+    Transcribe,
+    Translate,
+    Dub,
+    Render,
+}
+
+#[tauri::command]
+async fn process_project(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    action: Action,
+    refresh: bool,
+) -> Ipc<Detail> {
+    ipc(async {
+        let path = library.project(&id)?;
+        let manager = ToolManager::new(&library.data);
+        if matches!(action, Action::Render) {
+            let tools = manager.resolve(true).await?;
+            pipeline::render(&path, &tools).await?;
+        } else {
+            let run_mode = match action {
+                Action::Automatic => RunMode::Through(Through::Export),
+                Action::Transcribe => RunMode::Only(ManualStage::Transcribe),
+                Action::Translate => RunMode::Only(ManualStage::Translate),
+                Action::Dub => RunMode::Only(ManualStage::Dub),
+                Action::Render => unreachable!(),
+            };
+            let tools = if run_mode.needs_media() {
+                Some(manager.resolve(false).await?)
+            } else {
+                None
+            };
+            let mut settings = library.settings()?;
+            let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
+            if let Some(models) = prefs.models {
+                models.apply(&mut settings)?;
+            }
+            let provider = CloudInference::new(&settings, false)?;
+            pipeline::run_with_refresh(
+                &path,
+                &settings,
+                &provider,
+                run_mode,
+                tools.as_ref(),
+                refresh,
+            )
+            .await?;
+        }
+        detail(&app, &library, &path)
+    }
+    .await)
+}
+
+#[tauri::command]
+fn set_workflow(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    workflow: Workflow,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        let _lock = project::lock(&path)?;
+        let saved = path.join("desktop.json");
+        let mut prefs: ProjectPreferences = storage::load_or_default(&saved)?;
+        prefs.workflow = Some(workflow);
+        storage::save(&saved, &prefs)?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[tauri::command]
+fn set_project_models(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    models: Option<ModelConfig>,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        let _lock = project::lock(&path)?;
+        if let Some(models) = &models {
+            models.clone().apply(&mut library.settings()?)?;
+        }
+        let saved = path.join("desktop.json");
+        let mut prefs: ProjectPreferences = storage::load_or_default(&saved)?;
+        prefs.models = models;
+        storage::save(&saved, &prefs)?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[tauri::command]
+fn save_line(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    segment_id: u32,
+    translated: bool,
+    text: String,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        let _lock = project::lock(&path)?;
+        let text = text.trim();
+        ensure!(!text.is_empty(), "Dialogue cannot be empty");
+        let record = project::open(&path)?;
+        let transcript = path.join("transcript.json");
+        let mut segments: Vec<Segment> = storage::load(&transcript)?;
+        let segment = segments
+            .iter_mut()
+            .find(|segment| segment.id == segment_id)
+            .context("Dialogue line was not found")?;
+        let stage = if translated {
+            let translation = path.join("translation.json");
+            let mut values: Translation = storage::load(&translation)?;
+            let entry = values
+                .segments
+                .get_mut(&segment_id)
+                .context("Translate this dialogue first")?;
+            ensure!(
+                entry.source_fingerprint == pipeline::translation_source(&record, segment)?,
+                "Translate the updated transcript before editing this line"
+            );
+            entry.text = text.to_owned();
+            storage::save(&translation, &values)?;
+            Stage::TranslationReady
+        } else {
+            segment.text = text.to_owned();
+            project::validate_transcript(&mut segments, record.duration_ms)?;
+            storage::save(&transcript, &segments)?;
+            media::subtitles(&path.join("subtitles/original.srt"), &segments, |segment| {
+                &segment.text
+            })?;
+            Stage::TranscriptReady
+        };
+        storage::save(
+            &path.join("progress.json"),
+            &Progress {
+                stage,
+                completed: segments.len(),
+                total: segments.len(),
+                last_error: None,
+            },
+        )?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[tauri::command]
+fn set_speaker(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    speaker: String,
+    voice: Option<String>,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        let _lock = project::lock(&path)?;
+        let segments: Vec<Segment> = storage::load(&path.join("transcript.json"))?;
+        ensure!(
+            segments.iter().any(|segment| segment.speaker == speaker),
+            "Speaker was not found"
+        );
+        let voices = path.join("speakers.json");
+        let mut settings: Speakers = storage::load_or_default(&voices)?;
+        match voice.as_deref().map(str::trim) {
+            Some(selected) => {
+                ensure!(
+                    !selected.is_empty() && selected.len() <= 100,
+                    "Choose a voice"
+                );
+                settings.voices.insert(speaker, selected.to_owned());
+            }
+            None => {
+                settings.voices.remove(&speaker);
+            }
+        }
+        storage::save(&voices, &settings)?;
+        let current = detail(&app, &library, &path)?;
+        storage::save(
+            &path.join("progress.json"),
+            &Progress {
+                stage: if current.translation_ready {
+                    Stage::TranslationReady
+                } else {
+                    Stage::TranscriptReady
+                },
+                completed: segments.len(),
+                total: segments.len(),
+                last_error: None,
+            },
+        )?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[derive(Deserialize, Serialize)]
+struct Preferences {
+    workflow: Workflow,
+    models: ModelConfig,
+    default_voice: String,
+    source: String,
+    target: String,
+}
+
+#[tauri::command]
+fn get_preferences(library: State<'_, Library>) -> Ipc<Preferences> {
+    ipc((|| {
+        let settings = library.settings()?;
+        let defaults = library.defaults()?;
+        Ok(Preferences {
+            workflow: settings.workflow,
+            models: ModelConfig::from_settings(&settings),
+            default_voice: settings.default_voice,
+            source: defaults.source,
+            target: defaults.target,
+        })
+    })())
+}
+
+#[tauri::command]
+fn save_preferences(library: State<'_, Library>, preferences: Preferences) -> Ipc<()> {
+    ipc((|| {
+        let _lock = project::lock(&library.root)?;
+        ensure!(
+            !preferences.default_voice.trim().is_empty()
+                && !preferences.source.trim().is_empty()
+                && !preferences.target.trim().is_empty(),
+            "Enter a source language, target language and voice"
+        );
+        let mut settings = library.settings()?;
+        settings.workflow = preferences.workflow;
+        preferences.models.apply(&mut settings)?;
+        settings.default_voice = preferences.default_voice.trim().to_owned();
+        storage::save(&library.root.join("settings.json"), &settings)?;
+        storage::save(
+            &library.root.join("presets/translation.json"),
+            &ImportDefaults {
+                source: preferences.source,
+                target: preferences.target,
+            },
+        )
+    })())
+}
+
+#[tauri::command]
+async fn key_status() -> Ipc<[bool; 2]> {
+    tauri::async_runtime::spawn_blocking(|| {
+        [Provider::Gemini.has_key(), Provider::OpenRouter.has_key()]
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn save_key(provider: Provider, key: String) -> Ipc<()> {
+    tauri::async_runtime::spawn_blocking(move || ipc(provider.store_key(&key)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn reveal_project(app: AppHandle, library: State<'_, Library>, id: Option<String>) -> Ipc<()> {
+    ipc((|| {
+        let target = match id {
+            Some(id) => library.project(&id)?.join("project.json"),
+            None => library.root.join("projects"),
+        };
+        Ok(app.opener().reveal_item_in_dir(target)?)
+    })())
+}
+
+#[tauri::command]
+async fn export_copy(library: State<'_, Library>, id: String, destination: String) -> Ipc<()> {
+    let folder = library.project(&id).map_err(|error| error.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        ipc((|| {
+            let path = PathBuf::from(destination);
+            ensure!(
+                path.is_absolute()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")),
+                "Choose an MP4 destination"
+            );
+            let parent = path
+                .parent()
+                .context("Missing destination folder")?
+                .canonicalize()?;
+            ensure!(
+                !parent.starts_with(&folder),
+                "Choose somewhere outside the project folder"
+            );
+            let input = folder.join("exports/dubbed.mp4");
+            storage::copy(
+                &input,
+                &parent.join(path.file_name().context("Missing export filename")?),
+            )
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn update_tools(library: State<'_, Library>) -> Ipc<String> {
+    ipc(async {
+        let tools = ToolManager::new(&library.data).update(true).await?;
+        Ok(tools.ffmpeg.to_string_lossy().into_owned())
+    }
+    .await)
+}
+
+#[tauri::command]
+async fn app_update(app: AppHandle, install: bool) -> Ipc<String> {
+    ipc(async {
+        let (Some(endpoint), Some(key)) = (
+            option_env!("DUBBING_MACHINE_TAURI_FEED"),
+            option_env!("DUBBING_MACHINE_TAURI_PUBLIC_KEY"),
+        ) else {
+            return Ok("disabled".into());
+        };
+        let update = app
+            .updater_builder()
+            .pubkey(key)
+            .endpoints(vec![endpoint.parse()?])?
+            .build()?
+            .check()
+            .await?;
+        let Some(update) = update else {
+            return Ok("current".into());
+        };
+        if install {
+            update.download_and_install(|_, _| {}, || {}).await?;
+            return Ok(format!("installed:{}", update.version));
+        }
+        Ok(format!("available:{}", update.version))
+    }
+    .await)
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            app.manage(Library::new()?);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_projects,
+            get_project,
+            import_video,
+            process_project,
+            set_workflow,
+            set_project_models,
+            save_line,
+            set_speaker,
+            get_preferences,
+            save_preferences,
+            key_status,
+            save_key,
+            reveal_project,
+            export_copy,
+            update_tools,
+            app_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Dubbing Machine");
+}

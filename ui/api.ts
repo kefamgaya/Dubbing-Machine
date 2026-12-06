@@ -1,0 +1,73 @@
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+
+export type Mode = 'automatic' | 'manual';
+export type Provider = 'gemini' | 'open_router';
+export type Action = 'automatic' | 'transcribe' | 'translate' | 'dub' | 'render';
+export type Stage = 'imported' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'rendering' | 'complete';
+export interface Progress { stage: Stage; completed: number; total: number; last_error: string | null }
+export interface StageCost { requests: number; reported_usd: number; estimated_usd: number; unknown_requests: number }
+export interface Cost {
+  total_api_cost_usd: number | null; recorded_subtotal_usd: number; reported_usd: number;
+  estimated_usd: number; unknown_requests: number; stages: Record<string, StageCost>;
+}
+export interface Summary {
+  id: string; name: string; duration_ms: number; source_language: string; target_language: string;
+  progress: Progress; thumbnail: string | null; exported: boolean; updated_at: number; workflow: Mode; cost: Cost;
+}
+export interface Segment { id: number; start_ms: number; end_ms: number; speaker: string; text: string }
+export interface ModelConfig {
+  transcription_provider: Provider;
+  gemini_transcription_model: string;
+  openrouter_transcription_model: string;
+  translation_model: string;
+  speech_model: string;
+}
+export interface VoiceMatch {
+  voice: string;
+  suggested_voice: string;
+  profile: 'masculine' | 'feminine' | 'unclear';
+  source: 'automatic' | 'default' | 'manual';
+}
+export interface Detail {
+  summary: Summary; original: string; export: string | null; transcript: Segment[] | null;
+  translations: Record<number, string>; translation_ready: boolean;
+  voices: Record<string, VoiceMatch>; default_voice: string; models: ModelConfig; model_override: boolean;
+}
+export interface Preferences { source: string; target: string; workflow: Mode; default_voice: string; models: ModelConfig }
+export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode }
+
+export const api = {
+  list: () => invoke<Summary[]>('list_projects'),
+  project: (id: string) => invoke<Detail>('get_project', { id }),
+  import: (request: ImportRequest) => invoke<Detail>('import_video', { request }),
+  run: (id: string, action: Action, refresh: boolean) => invoke<Detail>('process_project', { id, action, refresh }),
+  workflow: (id: string, workflow: Mode) => invoke<Detail>('set_workflow', { id, workflow }),
+  models: (id: string, models: ModelConfig | null) => invoke<Detail>('set_project_models', { id, models }),
+  line: (id: string, segmentId: number, translated: boolean, text: string) => invoke<Detail>('save_line', { id, segmentId, translated, text }),
+  voice: (id: string, speaker: string, voice: string | null) => invoke<Detail>('set_speaker', { id, speaker, voice }),
+  preferences: () => invoke<Preferences>('get_preferences'),
+  savePreferences: (preferences: Preferences) => invoke<void>('save_preferences', { preferences }),
+  keys: () => invoke<[boolean, boolean]>('key_status'),
+  key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),
+  reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
+  export: (id: string, destination: string) => invoke<void>('export_copy', { id, destination }),
+  tools: () => invoke<string>('update_tools'),
+  update: (install: boolean) => invoke<string>('app_update', { install }),
+};
+
+export const title: Record<Stage, string> = {
+  imported: 'Ready to dub', extracting: 'Preparing audio', transcribing: 'Transcribing',
+  transcript_ready: 'Transcript ready', translating: 'Translating', translation_ready: 'Translation ready',
+  synthesizing: 'Generating voices', rendering: 'Rendering video', complete: 'Completed',
+};
+
+export const asset = (path: string) => convertFileSrc(path);
+export function duration(ms: number) {
+  const total = Math.floor(ms / 1000);
+  const minutes = Math.floor(total / 60).toString().padStart(2, '0');
+  return `${minutes}:${(total % 60).toString().padStart(2, '0')}`;
+}
+
+export const usd = new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6,
+}).format;

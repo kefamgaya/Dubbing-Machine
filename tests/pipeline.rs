@@ -1,0 +1,342 @@
+use anyhow::{Result, bail, ensure};
+use dubbing_machine::{
+    media,
+    pipeline::{self, ManualStage, RunMode, Through},
+    project::{self, Progress, Stage},
+    providers::{Inference, InferenceEngine, Provider, Settings, Speech, Usage, Utterance},
+    storage,
+    tools::MediaTools,
+};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    process::Command,
+};
+
+#[derive(Default)]
+struct Fixture {
+    transcriptions: Cell<usize>,
+    translations: Cell<usize>,
+    speech: Cell<usize>,
+    voice_names: RefCell<Vec<String>>,
+}
+
+fn reply<T>(data: T) -> Inference<T> {
+    Inference {
+        data,
+        usage: Usage {
+            provider: Provider::Gemini,
+            model: "fixture".into(),
+            request_id: None,
+            metrics: serde_json::json!({"total_tokens": 1}),
+            received_at_ns: None,
+            stage: None,
+            estimated_usd: Some(0.005),
+        },
+    }
+}
+
+impl InferenceEngine for Fixture {
+    async fn transcribe(
+        &self,
+        wav: &[u8],
+        _: &str,
+        length_ms: u64,
+    ) -> Result<Inference<Vec<Utterance>>> {
+        assert!(wav.starts_with(b"RIFF") && length_ms == 2400);
+        self.transcriptions.set(self.transcriptions.get() + 1);
+        Ok(reply(
+            [
+                (
+                    300,
+                    850,
+                    "Hello",
+                    "one",
+                    dubbing_machine::voice::VoiceProfile::Masculine,
+                    "Puck",
+                ),
+                (
+                    1200,
+                    2050,
+                    "Goodbye",
+                    "two",
+                    dubbing_machine::voice::VoiceProfile::Feminine,
+                    "Aoede",
+                ),
+            ]
+            .map(
+                |(start_ms, end_ms, text, speaker, profile, voice)| Utterance {
+                    start_ms,
+                    end_ms,
+                    speaker: speaker.into(),
+                    text: text.into(),
+                    voice_profile: Some(profile),
+                    voice_hint: Some(voice.into()),
+                },
+            )
+            .into(),
+        ))
+    }
+
+    async fn translate(&self, text: &str, _: &str, _: &str, _: u64) -> Result<Inference<String>> {
+        let call = self.translations.get() + 1;
+        self.translations.set(call);
+        if call == 2 {
+            bail!("simulated outage");
+        }
+        let mut translated = reply(if text == "Hello" { "Habari" } else { "Kwaheri" }.into());
+        translated.usage.provider = Provider::OpenRouter;
+        translated.usage.metrics = serde_json::json!({"cost": 0.007});
+        translated.usage.estimated_usd = None;
+        Ok(translated)
+    }
+
+    async fn speak(&self, _: &str, _: &str, voice: &str) -> Result<Inference<Speech>> {
+        self.speech.set(self.speech.get() + 1);
+        self.voice_names.borrow_mut().push(voice.into());
+        let bytes = (0..24_000)
+            .flat_map(|i| (if i % 100 < 50 { 3500_i16 } else { -3500 }).to_le_bytes())
+            .collect();
+        Ok(reply(Speech::Pcm {
+            bytes,
+            rate: 24_000,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn resumes_and_renders_a_portable_project() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let media = MediaTools::system().await?;
+    let video = data.path().join("sample.mp4");
+    let created = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x96:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300",
+            "-t",
+            "2.4",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&video)
+        .output()?;
+    ensure!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    let project =
+        project::import(&media, data.path(), "Demo", &video, "English", "Swahili").await?;
+    let inference = Fixture::default();
+    let settings = Settings::default();
+    let prerequisite = pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Translate),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        prerequisite
+            .to_string()
+            .contains("Run the transcription stage first")
+    );
+    assert_eq!(inference.transcriptions.get(), 0);
+    pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Transcribe),
+        Some(&media),
+    )
+    .await?;
+    assert_eq!(inference.translations.get(), 0);
+    assert_eq!(inference.speech.get(), 0);
+    let error = pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "simulated outage");
+    let status: Progress = storage::load(&project.join("progress.json"))?;
+    assert_eq!(status.stage, Stage::Translating);
+    assert_eq!((status.completed, status.total), (1, 2));
+    assert_eq!(status.last_error.as_deref(), Some("simulated outage"));
+
+    let missing = pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Dub),
+        Some(&media),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("Run the translation stage first")
+    );
+    assert_eq!(inference.speech.get(), 0);
+    pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Translate),
+        None,
+    )
+    .await?;
+    assert_eq!(inference.speech.get(), 0);
+    pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Dub),
+        Some(&media),
+    )
+    .await?;
+    pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await?;
+    assert_eq!(inference.transcriptions.get(), 1);
+    assert_eq!(inference.translations.get(), 3);
+    assert_eq!(inference.speech.get(), 2);
+    assert_eq!(*inference.voice_names.borrow(), ["Puck", "Aoede"]);
+    let ledger: serde_json::Value = storage::load(&project.join("usage.json"))?;
+    assert_eq!(ledger.as_object().unwrap().len(), 5);
+    let cost = dubbing_machine::cost::report(&project)?;
+    assert!((cost.total_api_cost_usd.unwrap() - 0.029).abs() < 0.000_000_1);
+    assert!((cost.reported_usd - 0.014).abs() < 0.000_000_1);
+    assert!((cost.estimated_usd - 0.015).abs() < 0.000_000_1);
+    assert_eq!(cost.unknown_requests, 0);
+    use dubbing_machine::cost::CostStage;
+    assert_eq!(cost.stages[&CostStage::Transcription].requests, 1);
+    assert_eq!(cost.stages[&CostStage::Translation].requests, 2);
+    assert_eq!(cost.stages[&CostStage::Dubbing].requests, 2);
+
+    let status: Progress = storage::load(&project.join("progress.json"))?;
+    assert_eq!(status.stage, Stage::Complete);
+    assert!(status.last_error.is_none());
+    let subtitles = fs::read_to_string(project.join("subtitles/swahili.srt"))?;
+    assert!(subtitles.contains("00:00:00,300 --> 00:00:00,850\nHabari"));
+    assert!(subtitles.contains("00:00:01,200 --> 00:00:02,050\nKwaheri"));
+
+    let automatic = project::import(
+        &media,
+        data.path(),
+        "Automatic",
+        &video,
+        "English",
+        "Swahili",
+    )
+    .await?;
+    pipeline::run(
+        &automatic,
+        &settings,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await?;
+    assert_eq!(inference.transcriptions.get(), 2);
+    assert_eq!(inference.translations.get(), 5);
+    assert_eq!(inference.speech.get(), 4);
+    assert!(automatic.join("exports/dubbed.mp4").is_file());
+
+    let export = project.join("exports/dubbed.mp4");
+    assert_eq!(media::video_duration(&media, &export).await?, 2400);
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&export)
+        .args([
+            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+        ])
+        .output()?;
+    ensure!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let samples: Vec<_> = raw
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    assert!(
+        samples[4800..9600]
+            .iter()
+            .all(|sample| sample.unsigned_abs() < 100)
+    );
+    assert!(
+        samples[19_200..28_800]
+            .iter()
+            .any(|sample| sample.unsigned_abs() > 1000)
+    );
+    assert!(
+        samples[45_600..52_800]
+            .iter()
+            .all(|sample| sample.unsigned_abs() < 100)
+    );
+
+    fs::remove_file(export)?;
+    let portable = data.path().join("Moved Demo");
+    fs::rename(project, &portable)?;
+    pipeline::render(&portable, &media).await?;
+    assert!(portable.join("exports/dubbed.mp4").is_file());
+
+    let changed = Settings {
+        translation_model: "fixture/second-choice".into(),
+        ..settings
+    };
+    pipeline::run_with_refresh(
+        &portable,
+        &changed,
+        &inference,
+        RunMode::Only(ManualStage::Translate),
+        None,
+        true,
+    )
+    .await?;
+    assert_eq!(inference.transcriptions.get(), 2);
+    assert_eq!(inference.translations.get(), 7);
+    assert_eq!(inference.speech.get(), 4);
+    let priced = dubbing_machine::cost::report(&portable)?;
+    assert!((priced.total_api_cost_usd.unwrap() - 0.043).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
+fn restores_last_good_json_backup() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("checkpoint.json");
+    storage::save(&path, &1_u32)?;
+    storage::save(&path, &2_u32)?;
+    fs::write(&path, b"unfinished")?;
+    assert_eq!(storage::load::<u32>(&path)?, 1);
+    storage::save(&path, &3_u32)?;
+    assert_eq!(storage::load::<u32>(&path)?, 3);
+    Ok(())
+}

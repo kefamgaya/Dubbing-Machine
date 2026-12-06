@@ -1,0 +1,526 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { isTauri } from '@tauri-apps/api/core';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { open, save } from '@tauri-apps/plugin-dialog';
+import {
+  ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Captions, Check, ChevronDown, Clapperboard,
+  Crown, Folder, FolderOpen, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
+  MoreHorizontal, Play, Plus, Search, Settings2, Square, Upload, Video, X, Zap,
+} from 'lucide-react';
+import { ModelFields, recommendedModels } from './Models';
+import { api, asset, duration, title, usd, type Action, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary } from './api';
+
+const logo = new URL('./logo.png', import.meta.url).href;
+
+type Page = 'Home' | 'Projects' | 'Voices' | 'Presets' | 'Settings';
+const nav = [{ name: 'Home', icon: House }, { name: 'Projects', icon: Folder }, { name: 'Voices', icon: Mic }, { name: 'Presets', icon: Layers }, { name: 'Settings', icon: Settings2 }] as const;
+const guide = [
+  { icon: AudioLines, title: 'Transcribe', description: 'Convert speech to text with speaker detection' },
+  { icon: Languages, title: 'Translate', description: 'Turn the transcript into natural Swahili' },
+  { icon: Mic, title: 'Generate Voices', description: 'Create realistic Swahili voices (multi-speaker)' },
+  { icon: Clapperboard, title: 'Export', description: 'Get your dubbed video' },
+];
+const wave = [3, 4, 14, 20, 30, 23, 12, 24, 36, 45, 57, 39, 28, 17, 10, 4, 3];
+const voices = ['Kore', 'Puck', 'Zephyr', 'Aoede', 'Charon', 'Fenrir', 'Leda', 'Orus', 'Sulafat', 'Vindemiatrix'];
+
+function WindowBar() {
+  return <header className="window-bar" data-tauri-drag-region>
+    <div className="brand" data-tauri-drag-region><img className="brand-icon" src={logo} alt=""/>Dubbing Machine</div>
+    <div className="window-actions">
+      <button aria-label="Minimize window" onClick={() => isTauri() && void getCurrentWindow().minimize()}><Minus size={20}/></button>
+      <button aria-label="Maximize or restore window" onClick={() => isTauri() && void getCurrentWindow().toggleMaximize()}><Square size={17}/></button>
+      <button className="close-window" aria-label="Close window" onClick={() => isTauri() && void getCurrentWindow().close()}><X size={23}/></button>
+    </div>
+  </header>;
+}
+
+function ModeSwitch({ mode, change, disabled }: { mode: Mode; change: (mode: Mode) => void; disabled?: boolean }) {
+  return <div className="mode-switch" aria-label="Dubbing workflow">
+    <button type="button" disabled={disabled} aria-pressed={mode === 'automatic'} onClick={() => change('automatic')}><Zap size={15}/> Automatic</button>
+    <button type="button" disabled={disabled} aria-pressed={mode === 'manual'} onClick={() => change('manual')}><ListOrdered size={16}/> Step by step</button>
+  </div>;
+}
+
+function ProjectThumb({ item }: { item: Summary }) {
+  return <div className="project-thumb">
+    {item.thumbnail ? <img src={asset(item.thumbnail)} alt=""/> : <Video size={24}/>}
+    <span>{duration(item.duration_ms)}</span>
+  </div>;
+}
+
+function ProjectRows({ projects, go, reveal, jobs }: { projects: Summary[]; go: (id: string) => void; reveal: (id: string) => void; jobs: Record<string, Action> }) {
+  return <div className="project-rows">
+    {projects.map(item => {
+      const { progress } = item;
+      const running = !!jobs[item.id];
+      const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
+      return <div className="project-row" key={item.id}>
+        <button className="project-main" onClick={() => go(item.id)}>
+          <ProjectThumb item={item}/>
+          <span className="project-description">
+            <strong>{item.name}</strong>
+            <span>{progress.last_error ? 'Needs attention' : progress.stage === 'complete' ? `Dubbed · ${new Date(item.updated_at * 1000).toLocaleDateString()}` : running ? `${title[progress.stage]}… ${percent}%` : title[progress.stage]}</span>
+            {running && <span className="thin-progress"><i style={{ width: `${percent}%` }}/></span>}
+          </span>
+        </button>
+        {item.cost.stages && Object.values(item.cost.stages).some(stage => stage.requests > 0) &&
+          <span className="row-cost" title="Recorded API cost">{item.cost.unknown_requests > 0 ? 'From ' : ''}{usd(item.cost.recorded_subtotal_usd)}</span>}
+        {progress.stage === 'complete' && <span className="complete-badge">Completed</span>}
+        <button className="icon-button" aria-label={`Show ${item.name} in folder`} title="Show in folder" onClick={() => reveal(item.id)}><MoreHorizontal size={21}/></button>
+      </div>;
+    })}
+  </div>;
+}
+
+function Home({ choose, projects, go, all, reveal, dragging, jobs }: {
+  choose: () => void; projects: Summary[]; go: (id: string) => void; all: () => void;
+  reveal: (id: string) => void; dragging: boolean; jobs: Record<string, Action>;
+}) {
+  return <main className="home">
+    <section className="hero">
+      <div className="hero-copy">
+        <h1>Turn Any Video into<br/>Swahili Dubbing</h1>
+        <p>Transcribe <span>·</span> Translate <span>·</span> Generate Voices <span>·</span> Export</p>
+      </div>
+      <div className="hero-art" aria-hidden="true">
+        <div className="clapper"><div/><span><Play size={40} fill="currentColor" strokeWidth={1}/></span></div>
+        <div className="hero-audio"><div className="translate-mark">A<span>文</span></div><div className="wave">{wave.map((height, index) => <i key={index} style={{ height, opacity: index > 1 && index < 7 ? .25 + index / 18 : 1 }}/>)}</div></div>
+      </div>
+    </section>
+    <div className="home-grid">
+      <div>
+        <section className={`import-panel ${dragging ? 'is-dragging' : ''}`} aria-label="Import video">
+          <div className="upload-glyph"><Upload size={31}/></div>
+          <h2>Import Video</h2>
+          <p>{dragging ? 'Drop your video to import it' : 'Drag and drop a video file or click to browse'}</p>
+          <button className="button primary choose" onClick={choose}><Folder size={20} fill="currentColor"/> Choose File</button>
+          <small>Supports MP4, MOV, MKV, AVI</small>
+        </section>
+        <section className="recent">
+          <div className="section-title"><h2>Recent Projects</h2><button className="text-button" onClick={all}>See All <ArrowRight size={17}/></button></div>
+          {projects.length ? <ProjectRows projects={projects.slice(0, 3)} go={go} reveal={reveal} jobs={jobs}/> :
+            <div className="empty-row"><FolderOpen size={24}/><span>Your recent projects will appear here.</span></div>}
+        </section>
+      </div>
+      <section className="guide">
+        <h2>How It Works</h2>
+        <ol>{guide.map(({ icon: Icon, title: heading, description }, index) =>
+          <li key={heading}><span className="guide-number">{index + 1}</span><span className="guide-icon"><Icon size={27}/></span><span><strong>{heading}</strong><p>{description}</p></span></li>
+        )}</ol>
+      </section>
+    </div>
+  </main>;
+}
+
+function Modal({ title: heading, close, children }: { title: string; close: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className="modal" onCancel={event => { event.preventDefault(); close(); }}>
+    <div className="modal-title"><h2>{heading}</h2><button className="icon-button" aria-label="Close dialog" onClick={close}><X size={21}/></button></div>
+    {children}
+  </dialog>;
+}
+
+function ImportDialog({ request, close, submit }: { request: ImportRequest; close: () => void; submit: (value: ImportRequest) => Promise<void> }) {
+  const [draft, setDraft] = useState(request);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  async function onSubmit(event: FormEvent) {
+    event.preventDefault(); setLoading(true); setError('');
+    try { await submit(draft); } catch (failure) { setError(String(failure)); } finally { setLoading(false); }
+  }
+  return <Modal title="Import video" close={() => { if (!loading) close(); }}>
+    <form className="form" onSubmit={onSubmit}>
+      <div className="file-label"><Video size={19}/><span>{draft.source.split(/[/\\]/).at(-1)}</span></div>
+      <label>Project name<input required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })}/></label>
+      <div className="form-grid"><label>Source language<input required value={draft.source_language} onChange={e => setDraft({ ...draft, source_language: e.target.value })}/></label>
+      <label>Target language<input required value={draft.target_language} onChange={e => setDraft({ ...draft, target_language: e.target.value })}/></label></div>
+      <div className="field-label">Dubbing workflow<ModeSwitch mode={draft.workflow} change={workflow => setDraft({ ...draft, workflow })}/></div>
+      {error && <div className="error" role="alert">{error}</div>}
+      <div className="form-actions"><button type="button" className="button secondary" disabled={loading} onClick={close}>Cancel</button><button className="button primary" disabled={loading}>{loading ? <LoaderCircle size={19} className="spin"/> : <Plus size={19}/>} {loading ? 'Preparing video…' : 'Import video'}</button></div>
+    </form>
+  </Modal>;
+}
+
+function KeysDialog({ close }: { close: () => void }) {
+  const [keys, setKeys] = useState<[boolean, boolean]>([false, false]);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState<Provider>();
+  const [draft, setDraft] = useState<Record<Provider, string>>({ gemini: '', open_router: '' });
+  useEffect(() => { void api.keys().then(setKeys).catch(failure => setError(String(failure))); }, []);
+  async function store(provider: Provider, index: number) {
+    setBusy(provider); setError('');
+    try {
+      await api.key(provider, draft[provider]);
+      setDraft(previous => ({ ...previous, [provider]: '' }));
+      setKeys(previous => index === 0 ? [true, previous[1]] : [previous[0], true]);
+    } catch (failure) { setError(String(failure)); } finally { setBusy(undefined); }
+  }
+  return <Modal title="API Keys" close={close}>
+    <div className="form"><p>Keys are stored in your operating system’s credential store.</p>
+      {(['gemini', 'open_router'] as const).map((provider, index) => <form key={provider} className="key-row" onSubmit={e => { e.preventDefault(); void store(provider, index); }}>
+        <label>{index === 0 ? 'Gemini' : 'OpenRouter'} {keys[index] && <span className="complete-badge">Saved</span>}
+          <input type="password" autoComplete="off" placeholder="Enter API key" required value={draft[provider]} onChange={e => setDraft({ ...draft, [provider]: e.target.value })}/>
+        </label>
+        <button className="button secondary" disabled={busy !== undefined}>{busy === provider ? 'Saving…' : 'Save key'}</button>
+      </form>)}
+      {error && <div className="error" role="alert">{error}</div>}
+    </div>
+  </Modal>;
+}
+
+function CostPanel({ item }: { item: Summary }) {
+  const cost = item.cost;
+  const requests = Object.values(cost.stages).reduce((count, stage) => count + stage.requests, 0);
+  return <section className="workspace-card cost-panel">
+    <div className="card-title"><h2>API Cost</h2><span>USD</span></div>
+    <strong className="cost-total">{cost.unknown_requests > 0 ? 'From ' : ''}{usd(cost.recorded_subtotal_usd)}</strong>
+    <p>{requests ? 'Recorded cost for this video' : 'No API calls yet'}</p>
+    <dl>{[['transcription', 'Transcription'], ['translation', 'Translation'], ['dubbing', 'Dubbing'], ['unclassified', 'Earlier requests']].map(([key, label]) => {
+      const stage = cost.stages[key];
+      if (!stage) return null;
+      return <div key={key}><dt>{label}</dt><dd>{stage.unknown_requests ? 'From ' : ''}{usd(stage.reported_usd + stage.estimated_usd)}</dd></div>;
+    })}</dl>
+    {!!requests && <div className="cost-notes"><span>Reported {usd(cost.reported_usd)}</span><span>Estimated {usd(cost.estimated_usd)}</span></div>}
+    {cost.unknown_requests > 0 && <small>{cost.unknown_requests} request(s) without pricing data.</small>}
+  </section>;
+}
+
+function VideoPreview({ detail, seek }: { detail: Detail; seek: number | null }) {
+  const [kind, setKind] = useState<'original' | 'dubbed' | undefined>();
+  const [failure, setFailure] = useState('');
+  const mediaRef = useRef<HTMLVideoElement>(null);
+  const selected = kind ?? (detail.export ? 'dubbed' : 'original');
+  const path = selected === 'dubbed' && detail.export ? detail.export : detail.original;
+  const previewVersion = selected === 'dubbed' && detail.summary.progress.stage === 'complete' ? detail.summary.updated_at : 0;
+  useEffect(() => {
+    setFailure('');
+  }, [path, previewVersion]);
+  useEffect(() => {
+    if (seek !== null && mediaRef.current && !failure) {
+      mediaRef.current.currentTime = seek / 1000;
+    }
+  }, [seek, failure]);
+  return <div className="preview">
+    <div className="preview-toolbar"><span><Video size={17}/> Preview</span><div>
+      <button aria-pressed={selected === 'original'} onClick={() => setKind('original')}>Original</button>
+      <button disabled={!detail.export} aria-pressed={selected === 'dubbed'} onClick={() => setKind('dubbed')}>Dubbed</button>
+    </div></div>
+    <div className="video-stage">
+      {failure ? <div className="preview-fallback"><Clapperboard size={42}/><p>{failure}</p></div> :
+        <video key={`${path}:${previewVersion}`} ref={mediaRef} controls preload="metadata" src={`${asset(path)}?v=${previewVersion}`} poster={detail.summary.thumbnail ? asset(detail.summary.thumbnail) : undefined}
+          onError={() => setFailure('This video format can be processed. Preview the exported MP4 here.')}/>}
+    </div>
+  </div>;
+}
+
+function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: () => void; saveModels: (models: ModelConfig | null) => Promise<Detail> }) {
+  const [draft, setDraft] = useState(detail.models);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  async function store(models: ModelConfig | null) {
+    setPending(true); setError('');
+    try { await saveModels(models); close(); } catch (failure) { setError(String(failure)); } finally { setPending(false); }
+  }
+  return <Modal title="Models for this video" close={() => { if (!pending) close(); }}>
+    <form className="form" onSubmit={e => { e.preventDefault(); void store(draft); }}>
+      <ModelFields value={draft} change={setDraft}/>
+      <p>New work uses these selections. Enable refresh in the workflow to update saved dialogue.</p>
+      {error && <div className="error" role="alert">{error}</div>}
+      <div className="form-actions split-actions">
+        {detail.model_override && <button type="button" className="text-button" disabled={pending} onClick={() => void store(null)}>Use Settings defaults</button>}
+        <button className="button primary" disabled={pending}><Check size={17}/> Apply to video</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo }: {
+  detail: Detail; busy?: Action; back: () => void; run: (action: Action, refresh: boolean) => void; setMode: (mode: Mode) => void;
+  update: (action: Promise<Detail>) => void; reveal: () => void; exportVideo: () => void;
+}) {
+  const [tab, setTab] = useState<'Transcript' | 'Translation' | 'Voices'>('Transcript');
+  const [editing, setEditing] = useState<number>();
+  const [text, setText] = useState('');
+  const [seek, setSeek] = useState<number | null>(null);
+  const [models, setModels] = useState(false);
+  const [refresh, setRefresh] = useState(false);
+  const { summary, transcript, translations, translation_ready } = detail;
+  const { progress } = summary;
+  const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
+  const speakers = Array.from(new Set(transcript?.map(line => line.speaker)));
+  return <main className="workspace">
+    <button className="text-button back" onClick={back}><ArrowLeft size={17}/> Projects</button>
+    <div className="workspace-heading"><div><h1>{summary.name}</h1><p>{summary.source_language === 'auto' ? 'Auto-detect' : summary.source_language} <ArrowRight size={14}/> {summary.target_language} <span>·</span> {duration(summary.duration_ms)}</p></div>
+      <div className="heading-actions"><button className="button secondary" onClick={reveal}><FolderOpen size={17}/> Folder</button>
+      <button className="button primary" onClick={exportVideo} disabled={!detail.export || !!busy || progress.stage !== "complete"}><ArrowDownToLine size={18}/> Export MP4</button></div></div>
+    <div className="editor-grid">
+      <div className="editor-main">
+        <VideoPreview detail={detail} seek={seek}/>
+        <section className="workspace-card dialogue">
+          <div className="editor-tabs">{(['Transcript', 'Translation', 'Voices'] as const).map(name => <button key={name} aria-pressed={tab === name} onClick={() => { setTab(name); setEditing(undefined); }}>{name === 'Voices' ? <Mic size={16}/> : name === 'Transcript' ? <Captions size={17}/> : <Languages size={17}/>} {name}</button>)}</div>
+          {tab === 'Voices' ? <div className="dialogue-body">{speakers.length ? <>
+            <p className="casting-note">Dubbing Machine matches a voice to each speaker during transcription. You can override any match.</p>
+            {speakers.map(speaker => {
+              const match = detail.voices[speaker];
+              const selected = match?.voice ?? detail.default_voice;
+              const profile = match?.profile === 'masculine' ? 'Masculine voice' : match?.profile === 'feminine' ? 'Feminine voice' : 'Voice profile unclear';
+              return <label className="voice-row" key={speaker}>
+                <span className="speaker-preview"><Mic size={18}/><span><strong>{speaker}</strong><small>{profile} · {match?.source === 'manual' ? 'Manual override' : match?.source === 'automatic' ? 'AI matched' : 'Default voice'}</small></span></span>
+                <select aria-label={`Voice for ${speaker}`} disabled={!!busy} value={match?.source === 'manual' ? selected : ''} onChange={event => update(api.voice(summary.id, speaker, event.target.value || null))}>
+                  <option value="">{match?.source === 'manual' ? 'Use automatic match' : `Auto · ${selected}`}</option>
+                  {Array.from(new Set([...voices, selected])).map(voice => <option key={voice} value={voice}>{voice}</option>)}
+                </select>
+              </label>;
+            })}
+          </> : <p className="empty-panel">Transcribe the video to match voices to its speakers.</p>}</div> :
+            <div className="dialogue-body">
+              {!transcript?.length && <p className="empty-panel">{transcript ? 'No dialogue was found in this video.' : 'Transcribe the video to review timed dialogue here.'}</p>}
+              {transcript?.map(line => {
+                const translated = tab === 'Translation';
+                const value = translated ? translations[line.id] : line.text;
+                return <div className="line-row" key={line.id}>
+                  <button className="time-button" title="Seek to dialogue" onClick={() => setSeek(line.start_ms)}>{duration(line.start_ms)}</button>
+                  <div><small>{line.speaker}</small>
+                  {editing === line.id ? <div className="line-edit"><textarea value={text} onChange={e => setText(e.target.value)} autoFocus/>
+                    <button className="button primary" disabled={!text.trim()} onClick={() => { update(api.line(summary.id, line.id, translated, text)); setEditing(undefined); }}>Save</button>
+                    <button className="button secondary" onClick={() => setEditing(undefined)}>Cancel</button></div> : <p>{value || 'Translation pending'}</p>}</div>
+                  {value && editing !== line.id && <button className="text-button" disabled={!!busy} onClick={() => { setText(value); setEditing(line.id); }}>Edit</button>}
+                </div>;
+              })}
+            </div>}
+        </section>
+      </div>
+      <aside className="workspace-side">
+        <section className="workspace-card workflow">
+          <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={!!busy} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
+          <ModeSwitch mode={summary.workflow} change={setMode} disabled={!!busy}/>
+          <div className="workflow-status" role="status">
+            {busy && <LoaderCircle className="spin" size={17}/>}<span>{title[progress.stage]}{busy && progress.total > 0 && ` · ${percent}%`}</span>
+          </div>
+          {busy && <span className="thin-progress"><i style={{ width: `${percent}%` }}/></span>}
+          {progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
+          {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
+          {summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={!!busy} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
+            <div className="step-buttons">
+              <button className="button secondary" disabled={!!busy} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
+              <button className="button secondary" disabled={!!busy || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
+              <button className="button primary" disabled={!!busy || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and export {progress.stage === 'complete' && <Check size={17}/>}</button>
+            </div>}
+          {detail.export && progress.stage === 'complete' && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
+        </section>
+        <CostPanel item={summary}/>
+      </aside>
+    </div>
+    {models && <ProjectModels detail={detail} close={() => setModels(false)} saveModels={async value => {
+      const saved = await api.models(summary.id, value);
+      update(Promise.resolve(saved));
+      return saved;
+    }}/>}
+  </main>;
+}
+
+function ConfigPage({ page, preferences, onSave, openKeys, notify }: {
+  page: 'Voices' | 'Presets' | 'Settings'; preferences: Preferences;
+  onSave: (value: Preferences) => Promise<void>; openKeys: () => void; notify: (message: string) => void;
+}) {
+  const [draft, setDraft] = useState(preferences);
+  const [busy, setBusy] = useState(false);
+  const [systemTask, setTask] = useState('');
+  useEffect(() => { setDraft(preferences); }, [preferences]);
+  async function store(event: FormEvent) {
+    event.preventDefault(); setBusy(true);
+    try { await onSave(draft); notify('Preferences saved.'); } catch (error) { notify(String(error)); } finally { setBusy(false); }
+  }
+  async function system(label: string, action: () => Promise<string>, message: (result: string) => string) {
+    setTask(label);
+    try { notify(message(await action())); } catch (error) { notify(String(error)); } finally { setTask(''); }
+  }
+  const defaults = [['English → Swahili', 'English', 'Swahili'], ['Auto-detect → Swahili', 'auto', 'Swahili'], ['Swahili → English', 'Swahili', 'English']];
+  return <main className="inner-page">
+    <div className="page-heading"><h1>{page}</h1></div>
+    <form className={`workspace-card preferences form ${page === "Settings" ? "settings-card" : ""}`} onSubmit={store}>
+      {page === 'Voices' ? <>
+        <div className="card-title"><h2>Fallback Gemini voice</h2></div>
+        <p>Used when transcription cannot match a speaker’s voice confidently. Review automatic matches and overrides in each project.</p>
+        <div className="voice-catalog">{Array.from(new Set([...voices, draft.default_voice])).map(voice =>
+          <button type="button" key={voice} aria-pressed={draft.default_voice === voice} onClick={() => setDraft({ ...draft, default_voice: voice })}><Mic size={19}/> {voice}{draft.default_voice === voice && <Check size={17}/>}</button>
+        )}</div>
+      </> : page === 'Presets' ? <>
+        <div className="card-title"><h2>Import defaults</h2></div>
+        <div className="preset-buttons">{defaults.map(([name, source, target]) => <button key={name} type="button" className="button secondary" onClick={() => setDraft({ ...draft, source, target })}><Languages size={17}/> {name}</button>)}</div>
+        <div className="form-grid"><label>Source language<input required value={draft.source} onChange={e => setDraft({ ...draft, source: e.target.value })}/></label>
+        <label>Target language<input required value={draft.target} onChange={e => setDraft({ ...draft, target: e.target.value })}/></label></div>
+      </> : <>
+        <div className="settings-workflow">
+          <div><h2>Default workflow</h2><p>Applied to newly imported videos.</p></div>
+          <ModeSwitch mode={draft.workflow} change={workflow => setDraft({ ...draft, workflow })}/>
+        </div>
+        <ModelFields value={draft.models} change={models => setDraft({ ...draft, models })}/>
+        <p className="model-note">Open a project’s Models panel to choose different models for that video.</p>
+      </>}
+      <div className="form-actions"><button className="button primary" disabled={busy}><Check size={17}/> Save preferences</button></div>
+    </form>
+    {page === 'Settings' && <section className="workspace-card preferences settings-card system-controls">
+      <div className="card-title"><h2>Application</h2></div>
+      <button className="button secondary" onClick={openKeys}><Crown size={18}/> Manage API keys</button>
+      <button className="button secondary" onClick={() => void api.reveal().catch(error => notify(String(error)))}><FolderOpen size={18}/> Show project library</button>
+      <button className="button secondary" disabled={!!systemTask} onClick={() => void system('tools', api.tools, () => 'FFmpeg and FFprobe are ready.')}><ArrowDownToLine size={18}/> {systemTask === 'tools' ? 'Checking media tools…' : 'Update FFmpeg and FFprobe'}</button>
+      <button className="button secondary" disabled={!!systemTask} onClick={() => void system('app', () => api.update(true), value => value === 'disabled' ? 'This build has no signed desktop release feed configured.' : value === 'current' ? 'Dubbing Machine is up to date.' : `Update ${value.split(':')[1]} downloaded. Reopen Dubbing Machine to use it.`)}><Zap size={17}/> {systemTask === 'app' ? 'Checking application…' : 'Check for app updates'}</button>
+    </section>}
+  </main>;
+}
+
+const initialPreferences: Preferences = { source: 'auto', target: 'Swahili', workflow: 'automatic', default_voice: 'Kore', models: recommendedModels };
+
+export function App() {
+  const [page, setPage] = useState<Page>('Home');
+  const [projects, setProjects] = useState<Summary[]>([]);
+  const [active, setActive] = useState<string>();
+  const [detail, setDetail] = useState<Detail>();
+  const [preferences, setPreferences] = useState(initialPreferences);
+  const [jobs, setJobs] = useState<Record<string, Action>>({});
+  const [importing, setImporting] = useState<ImportRequest>();
+  const [keys, setKeys] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [query, setQuery] = useState('');
+  const [message, setMessage] = useState('');
+  const activeRef = useRef<string | undefined>(undefined);
+  const pollBusy = Object.keys(jobs).length > 0;
+
+  const notify = useCallback((value: string) => setMessage(value), []);
+  const updateList = useCallback(async () => {
+    setProjects(await api.list());
+  }, []);
+  const refresh = useCallback(async () => {
+    const id = activeRef.current;
+    await Promise.all([updateList(), id && api.project(id).then(value => {
+      if (activeRef.current === id) setDetail(value);
+    })]);
+  }, [updateList]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    void updateList().catch(error => notify(String(error)));
+    void api.preferences().then(setPreferences).catch(error => notify(String(error)));
+    void api.update(false).then(value => {
+      if (value.startsWith('available:')) notify(`Dubbing Machine ${value.split(':')[1]} is available in Settings.`);
+    }).catch(() => {});
+  }, [notify, updateList]);
+
+  useEffect(() => {
+    if (!pollBusy) return;
+    const timer = window.setInterval(() => void refresh().catch(() => {}), 1000);
+    return () => window.clearInterval(timer);
+  }, [pollBusy, refresh]);
+
+  useEffect(() => {
+    if (!message) return;
+    const timer = window.setTimeout(() => setMessage(''), 8000);
+    return () => window.clearTimeout(timer);
+  }, [message]);
+
+  const prepare = useCallback((path: string) => {
+    const file = path.split(/[/\\]/).pop() || 'Untitled video';
+    const name = file.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*]/g, ' ').trim().slice(0, 80);
+    setImporting({ source: path, name: name || 'Untitled video', source_language: preferences.source, target_language: preferences.target, workflow: preferences.workflow });
+  }, [preferences]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const unsubscribe = getCurrentWebview().onDragDropEvent(event => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (payload.type === 'enter' || payload.type === 'over') setDragging(true);
+      if (payload.type === 'leave' || payload.type === 'drop') setDragging(false);
+      if (payload.type === 'drop') {
+        const path = payload.paths.find(value => /\.(mp4|mov|mkv|avi|webm|m4v)$/i.test(value));
+        if (path) prepare(path);
+        else notify('Choose an MP4, MOV, MKV, AVI, WebM, or M4V video.');
+      }
+    });
+    void unsubscribe.catch(error => notify(String(error)));
+    return () => { disposed = true; void unsubscribe.then(unlisten => unlisten()).catch(() => {}); };
+  }, [notify, prepare]);
+
+  async function choose() {
+    try {
+      const file = await open({ title: 'Choose a video', multiple: false, filters: [{ name: 'Video', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'] }] });
+      if (typeof file === 'string') prepare(file);
+    } catch (error) { notify(String(error)); }
+  }
+  function navigate(destination: Page) {
+    activeRef.current = undefined;
+    setActive(undefined);
+    setPage(destination);
+  }
+  function openProject(id: string) {
+    setPage('Projects');
+    setActive(id);
+    activeRef.current = id;
+    void api.project(id).then(value => { if (activeRef.current === id) setDetail(value); }).catch(error => notify(String(error)));
+  }
+  async function importProject(request: ImportRequest) {
+    const value = await api.import(request);
+    setImporting(undefined);
+    setDetail(value);
+    openProject(value.summary.id);
+    await updateList();
+  }
+  function updateProject(action: Promise<Detail>) {
+    void action.then(value => {
+      if (activeRef.current === value.summary.id) setDetail(value);
+      return updateList();
+    }).catch(error => notify(String(error)));
+  }
+  function run(id: string, action: Action, refreshDialogue: boolean) {
+    if (jobs[id]) return;
+    setJobs(previous => ({ ...previous, [id]: action }));
+    void api.run(id, action, refreshDialogue).then(value => {
+      if (activeRef.current === id) setDetail(value);
+      if (value.summary.progress.stage === 'complete') notify('Dubbed video is ready.');
+    }).catch(error => notify(String(error))).finally(() => {
+      setJobs(previous => Object.fromEntries(Object.entries(previous).filter(([project]) => project !== id)));
+      void refresh().catch(() => {});
+    });
+  }
+  async function saveExport(item: Summary) {
+    try {
+      const path = await save({ title: 'Save dubbed video', defaultPath: `${item.name}-dubbed.mp4`, filters: [{ name: 'MP4 video', extensions: ['mp4'] }] });
+      if (path) { await api.export(item.id, path); notify('Dubbed video saved.'); }
+    } catch (error) { notify(String(error)); }
+  }
+  const reveal = (id: string) => void api.reveal(id).catch(error => notify(String(error)));
+  const filtered = projects.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+
+  return <div className="app-frame">
+    <WindowBar/>
+    <div className="app-body">
+      <aside className="sidebar">
+        <nav aria-label="Main navigation">{nav.map(({ name, icon: Icon }) =>
+          <button key={name} className={page === name ? 'selected' : ''} aria-current={page === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={25}/> {name}</button>
+        )}</nav>
+        <button className="api-keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
+      </aside>
+      <div className="app-content">
+        {active ? detail?.summary.id === active ?
+          <Workspace key={active} detail={detail} busy={jobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
+            setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}/> :
+            <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
+          : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject} all={() => navigate('Projects')} reveal={reveal} dragging={dragging} jobs={jobs}/>
+          : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button></div>
+              <label className="search"><Search size={18}/><input placeholder="Search projects" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}/></label>
+              {filtered.length ? <ProjectRows projects={filtered} go={openProject} reveal={reveal} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query ? 'No matching projects.' : 'Import a video to create a project.'}</div>}</main>
+          : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify}/>}
+      </div>
+    </div>
+    {importing && <ImportDialog key={importing.source} request={importing} close={() => setImporting(undefined)} submit={importProject}/>}
+    {keys && <KeysDialog close={() => setKeys(false)}/>}
+    {message && <div className="toast" role="status"><span>{message}</span><button className="icon-button" aria-label="Dismiss notification" onClick={() => setMessage('')}><X size={17}/></button></div>}
+  </div>;
+}

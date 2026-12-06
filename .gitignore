@@ -1,0 +1,9 @@
+/target/
+.DS_Store
+/Dubbing Machine/
+/SautiDub/
+/node_modules
+/dist/
+/src-tauri/target/
+/src-tauri/gen/
+/artifacts/
