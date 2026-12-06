@@ -31,6 +31,7 @@ pub enum Through {
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ManualStage {
+    Separate,
     Transcribe,
     Translate,
     Dub,
@@ -136,6 +137,27 @@ impl<'a> Job<'a> {
         mode: RunMode,
         refresh: bool,
     ) -> Result<()> {
+        if matches!(
+            mode,
+            RunMode::Through(Through::Export) | RunMode::Only(ManualStage::Separate)
+        ) {
+            let previous = std::mem::take(&mut self.progress);
+            self.prepare_soundtrack(project, settings.bandit_device)
+                .await?;
+            if matches!(mode, RunMode::Only(ManualStage::Separate)) {
+                if matches!(
+                    previous.stage,
+                    Stage::Imported
+                        | Stage::PreparingSoundtrack
+                        | Stage::SeparatingSoundtrack
+                        | Stage::SoundtrackReady
+                ) {
+                    return self.checkpoint(Stage::SoundtrackReady, 1, 1);
+                }
+                self.progress = previous;
+                return storage::save(&self.path.join("progress.json"), &self.progress);
+            }
+        }
         let transcript = match mode {
             RunMode::Through(_) | RunMode::Only(ManualStage::Transcribe) => {
                 let transcript = self
@@ -204,6 +226,32 @@ impl<'a> Job<'a> {
 
     fn media_tools(&self) -> Result<&'a MediaTools> {
         self.tools.context("This stage requires FFmpeg and FFprobe")
+    }
+
+    async fn prepare_soundtrack(&mut self, project: &Project, device: BanditDevice) -> Result<()> {
+        self.checkpoint(Stage::PreparingSoundtrack, 0, 0)?;
+        if self.path.join("audio/background.wav").try_exists()?
+            || self.path.join("audio/no-source-audio").try_exists()?
+            || self
+                .saved_transcript(project)
+                .is_ok_and(|lines| lines.is_empty())
+        {
+            return Ok(());
+        }
+        let stems = self.path.join("audio/bandit-v2");
+        if stems.try_exists()? {
+            return Stems::new(&stems).validate(project.duration_ms);
+        }
+        let tools = self.media_tools()?;
+        let original = self.path.join(&project.original);
+        if !media::has_audio(tools, &original).await? {
+            return storage::atomic_write(&self.path.join("audio/no-source-audio"), |_| Ok(()));
+        }
+        let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
+        let normalized = scratch.path().join("soundtrack.wav");
+        media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
+        self.separate_layers(&normalized, &stems, project.duration_ms, device, true)
+            .await
     }
 
     async fn transcribe(
@@ -539,25 +587,44 @@ impl<'a> Job<'a> {
         if folder.try_exists()? {
             stems.validate(project.duration_ms).context("Cached BandIt stems are incomplete. Move audio/bandit-v2 out of the project and render again")?;
         } else {
-            self.checkpoint(Stage::PreparingSeparator, 0, 0)?;
-            let separator = Separator::prepare(tools.offline, device).await?;
-            self.checkpoint(Stage::SeparatingAudio, 0, 0)?;
-            let staging = self.path.join(".work/bandit-v2");
-            fs::create_dir_all(&staging)?;
-            let new_stems = Stems::new(&staging);
-            separator
-                .separate(&normalized, &new_stems, |done, total| {
-                    self.checkpoint(Stage::SeparatingAudio, done, total)
-                })
+            self.separate_layers(&normalized, &folder, project.duration_ms, device, false)
                 .await?;
-            new_stems.validate(project.duration_ms)?;
-            fs::rename(staging, folder)?;
         }
         Ok(Some(media::Soundtrack::Separated {
             original: normalized,
             music: stems.music,
             effects: stems.effects,
         }))
+    }
+
+    async fn separate_layers(
+        &mut self,
+        normalized: &Path,
+        folder: &Path,
+        duration_ms: u64,
+        device: BanditDevice,
+        first_step: bool,
+    ) -> Result<()> {
+        let tools = self.media_tools()?;
+        let (preparing, separating) = if first_step {
+            (Stage::PreparingSoundtrack, Stage::SeparatingSoundtrack)
+        } else {
+            (Stage::PreparingSeparator, Stage::SeparatingAudio)
+        };
+        self.checkpoint(preparing, 0, 0)?;
+        let separator = Separator::prepare(tools.offline, device).await?;
+        self.checkpoint(separating, 0, 0)?;
+        let staging = self.path.join(".work/bandit-v2");
+        fs::create_dir_all(&staging)?;
+        let new_stems = Stems::new(&staging);
+        separator
+            .separate(normalized, &new_stems, |done, total| {
+                self.checkpoint(separating, done, total)
+            })
+            .await?;
+        new_stems.validate(duration_ms)?;
+        fs::rename(staging, folder)?;
+        Ok(())
     }
 
     fn translation_subtitles(

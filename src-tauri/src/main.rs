@@ -16,12 +16,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 mod app_updates;
+mod project_library;
 use app_updates::{AppUpdates, allow_work};
 
 type Ipc<T> = std::result::Result<T, String>;
@@ -52,13 +54,18 @@ impl Library {
     fn project(&self, id: &str) -> Result<PathBuf> {
         let path = Path::new(id);
         ensure!(
-            matches!(
-                (path.components().next(), path.components().count()),
-                (Some(Component::Normal(_)), 1)
-            ),
+            !id.starts_with('.')
+                && matches!(
+                    (path.components().next(), path.components().count()),
+                    (Some(Component::Normal(_)), 1)
+                ),
             "Invalid project ID"
         );
         let root = self.root.join("projects").canonicalize()?;
+        ensure!(
+            fs::symlink_metadata(root.join(path))?.is_dir(),
+            "Project folder could not be found"
+        );
         let result = root.join(path).canonicalize()?;
         ensure!(
             result.parent() == Some(root.as_path()),
@@ -106,6 +113,7 @@ impl Default for ImportDefaults {
 struct ProjectPreferences {
     workflow: Option<Workflow>,
     models: Option<ModelConfig>,
+    folder: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -204,6 +212,7 @@ impl ModelConfig {
 struct Summary {
     id: String,
     name: String,
+    folder: Option<String>,
     duration_ms: u64,
     source_language: String,
     target_language: String,
@@ -274,6 +283,7 @@ fn summary(app: &AppHandle, library: &Library, path: &Path, project: &Project) -
             .to_string_lossy()
             .into_owned(),
         name: project.name.clone(),
+        folder: prefs.folder,
         duration_ms: project.duration_ms,
         source_language: project.source_language.clone(),
         target_language: project.target_language.clone(),
@@ -321,7 +331,9 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
     let summary = summary(app, library, path, &project)?;
     let soundtrack = if path.join("audio/background.wav").is_file() {
         SoundtrackSource::Provided
-    } else if transcript.as_ref().is_some_and(Vec::is_empty) {
+    } else if transcript.as_ref().is_some_and(Vec::is_empty)
+        || path.join("audio/no-source-audio").is_file()
+    {
         SoundtrackSource::Original
     } else if ["dialogue.wav", "music.wav", "effects.wav"]
         .iter()
@@ -397,6 +409,7 @@ struct ImportRequest {
     source_language: String,
     target_language: String,
     workflow: Workflow,
+    folder: Option<String>,
 }
 
 #[tauri::command]
@@ -408,6 +421,7 @@ async fn import_video(
 ) -> Ipc<Detail> {
     ipc(async {
         let _work = allow_work(&updates)?;
+        project_library::validate_folder(&library, request.folder.as_deref())?;
         let source = PathBuf::from(request.source);
         ensure!(
             source.is_absolute() && source.is_file(),
@@ -423,11 +437,13 @@ async fn import_video(
             request.target_language.trim(),
         )
         .await?;
+        let _project = project::lock(&path)?;
         storage::save(
             &path.join("desktop.json"),
             &ProjectPreferences {
                 workflow: Some(request.workflow),
                 models: None,
+                folder: request.folder,
             },
         )?;
         let project = project::open(&path)?;
@@ -455,6 +471,7 @@ async fn import_video(
 #[serde(rename_all = "snake_case")]
 enum Action {
     Automatic,
+    Separate,
     Transcribe,
     Translate,
     Dub,
@@ -480,6 +497,7 @@ async fn process_project(
         } else {
             let run_mode = match action {
                 Action::Automatic => RunMode::Through(Through::Export),
+                Action::Separate => RunMode::Only(ManualStage::Separate),
                 Action::Transcribe => RunMode::Only(ManualStage::Transcribe),
                 Action::Translate => RunMode::Only(ManualStage::Translate),
                 Action::Dub => RunMode::Only(ManualStage::Dub),
@@ -778,6 +796,77 @@ fn reveal_project(app: AppHandle, library: State<'_, Library>, id: Option<String
 }
 
 #[tauri::command]
+fn open_project_video(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    dubbed: bool,
+) -> Ipc<()> {
+    ipc((|| {
+        let source = preview_source(&library, &id, dubbed)?;
+        Ok(app
+            .opener()
+            .open_path(source.to_string_lossy(), None::<&str>)?)
+    })())
+}
+
+fn preview_source(library: &Library, id: &str, dubbed: bool) -> Result<PathBuf> {
+    let path = library.project(id)?;
+    let source = if dubbed {
+        path.join("exports/dubbed.mp4")
+    } else {
+        path.join(project::open(&path)?.original)
+    };
+    ensure!(
+        source.is_file() && source.canonicalize()? == source,
+        "Project video is unavailable"
+    );
+    Ok(source)
+}
+
+#[tauri::command]
+async fn prepare_video_preview(
+    app: AppHandle,
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    id: String,
+    dubbed: bool,
+) -> Ipc<String> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let source = preview_source(&library, &id, dubbed)?;
+        let metadata = source.metadata()?;
+        let mut key = DefaultHasher::new();
+        source.hash(&mut key);
+        metadata.len().hash(&mut key);
+        metadata.modified()?.hash(&mut key);
+        let cache = library
+            .data
+            .join("previews")
+            .join(format!("{:016x}", key.finish()));
+        fs::create_dir_all(&cache)?;
+        let cache = cache.canonicalize()?;
+        let _preview = project::lock(&cache)?;
+        let extension = if cfg!(target_os = "linux") {
+            "webm"
+        } else {
+            "mp4"
+        };
+        let name = format!("preview-v1.{extension}");
+        let proxy = cache.join(&name);
+        if !proxy.is_file() {
+            let tools = ToolManager::new(&library.data).resolve(false).await?;
+            let staging = tempfile::tempdir_in(&cache)?;
+            let generated = staging.path().join(name);
+            media::make_preview(&tools, &source, &generated).await?;
+            fs::rename(generated, &proxy)?;
+        }
+        file_asset(&app, &proxy)?.context("Preview could not be prepared")
+    }
+    .await)
+}
+
+#[tauri::command]
 async fn export_copy(
     library: State<'_, Library>,
     updates: State<'_, AppUpdates>,
@@ -788,6 +877,7 @@ async fn export_copy(
     let folder = library.project(&id).map_err(|error| error.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         ipc((|| {
+            let _project = project::lock(&folder)?;
             let path = PathBuf::from(destination);
             ensure!(
                 path.is_absolute()
@@ -837,6 +927,13 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            project_library::list_folders,
+            project_library::create_folder,
+            project_library::move_to_folder,
+            project_library::duplicate_project,
+            project_library::delete_project,
+            project_library::list_deleted_projects,
+            project_library::restore_project,
             get_project,
             import_video,
             process_project,
@@ -852,6 +949,8 @@ fn main() {
             key_status,
             save_key,
             reveal_project,
+            open_project_video,
+            prepare_video_preview,
             export_copy,
             update_tools,
             app_updates::stage_app_update,

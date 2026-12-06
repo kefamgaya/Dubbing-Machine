@@ -86,6 +86,18 @@ svg { flex-shrink: 0; }
 .guide li strong { display: block; font-size: clamp(15px,1.14vw,19px); font-weight: 720; letter-spacing: -.024em; margin-top: 2px; }
 .guide li p { color: var(--muted); font-size: clamp(13px,1.0vw,16px); line-height: 1.35; }
 .project-rows, .empty-row { border: 1px solid var(--line); border-radius: 15px; overflow: hidden; background: #ffffff4a; }
+.project-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.project-filters button { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: #fff; font-size: 13px; overflow-wrap: anywhere; }
+.project-filters button[aria-pressed=true] { border-color: #e3d0a3; background: #fff7e5; color: #684606; font-weight: 700; }
+.project-filters button:hover { border-color: #c2a876; }
+.project-action-buttons,.move-folder { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
+.move-folder label { flex: 1 1 185px; }
+.button.danger { background: #a3222f; color: #fff; }
+.button.danger:hover { background: #861e28; }
+.button.danger-outline { border: 1px solid #edd0d2; color: #a3222f; }
+.button.danger-outline:hover { background: #fff2f2; }
+.deleted-project { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; overflow-wrap: anywhere; }
+.deleted-project + .deleted-project { border-top: 1px solid var(--line); }
 .project-row { min-height: 77px; display: flex; align-items: center; gap: 14px; padding: 8px 15px 8px clamp(11px,1.12vw,19px); }
 .project-row + .project-row { border-top: 1px solid var(--line); }
 .project-row:hover { background: #f0f2f6; }

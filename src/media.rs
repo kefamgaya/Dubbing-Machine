@@ -217,6 +217,46 @@ pub async fn mux(
     Ok(())
 }
 
+pub async fn make_preview(tools: &MediaTools, source: &Path, output: &Path) -> Result<()> {
+    let mut cmd = ffmpeg(tools);
+    cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+        .arg(source)
+        .args(["-map", "0:V:0", "-map", "0:a:0?", "-ac", "2", "-sn", "-dn"]);
+    let scale = "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2";
+    if output.extension().is_some_and(|ext| ext == "webm") {
+        cmd.args([
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "6",
+            "-b:v",
+            "1M",
+            "-vf",
+            scale,
+            "-c:a",
+            "libvorbis",
+        ]);
+    } else {
+        if compatible_h264(tools, source).await? {
+            cmd.args(["-c:v", "copy"]);
+        } else {
+            ensure!(
+                tools.h264_encoder,
+                "FFmpeg needs H.264 encoding to create an MP4 preview"
+            );
+            cmd.args([
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", scale,
+            ]);
+        }
+        cmd.args(["-c:a", "aac", "-movflags", "+faststart"]);
+    }
+    cmd.arg(output);
+    run(cmd).await?;
+    Ok(())
+}
+
 async fn compatible_h264(tools: &MediaTools, source: &Path) -> Result<bool> {
     let mut cmd = Command::new(&tools.ffprobe);
     cmd.args([

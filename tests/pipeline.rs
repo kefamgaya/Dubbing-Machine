@@ -191,6 +191,19 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
     save_fixture_stems(&project)?;
     let inference = Fixture::default();
     let settings = Settings::default();
+    pipeline::run(
+        &project,
+        &settings,
+        &inference,
+        RunMode::Only(ManualStage::Separate),
+        Some(&media),
+    )
+    .await?;
+    let status: Progress = storage::load(&project.join("progress.json"))?;
+    assert_eq!(status.stage, Stage::SoundtrackReady);
+    assert_eq!(inference.transcriptions.get(), 0);
+    assert_eq!(inference.translations.get(), 0);
+    assert_eq!(inference.speech.get(), 0);
     let prerequisite = pipeline::run(
         &project,
         &settings,

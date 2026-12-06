@@ -2,8 +2,8 @@ import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 export type Mode = 'automatic' | 'manual';
 export type Provider = 'gemini' | 'open_router';
-export type Action = 'automatic' | 'transcribe' | 'translate' | 'dub' | 'render';
-export type Stage = 'imported' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'preparing_separator' | 'separating_audio' | 'rendering' | 'complete';
+export type Action = 'automatic' | 'separate' | 'transcribe' | 'translate' | 'dub' | 'render';
+export type Stage = 'imported' | 'preparing_soundtrack' | 'separating_soundtrack' | 'soundtrack_ready' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'preparing_separator' | 'separating_audio' | 'rendering' | 'complete';
 export interface Progress {
   stage: Stage; completed: number; total: number; last_error: string | null;
   rate_limit: { provider: Provider; retry_at_ms: number; attempt: number; max_retries: number } | null;
@@ -15,8 +15,10 @@ export interface Cost {
 }
 export interface Summary {
   id: string; name: string; duration_ms: number; source_language: string; target_language: string;
+  folder: string | null;
   progress: Progress; thumbnail: string | null; exported: boolean; updated_at: number; workflow: Mode; cost: Cost;
 }
+export interface DeletedProject { id: string; name: string }
 export interface Segment { id: number; start_ms: number; end_ms: number; speaker: string; text: string }
 export interface ModelConfig {
   transcription_provider: Provider;
@@ -50,10 +52,17 @@ export interface BanditStatus {
 }
 export type BanditProgress = { stage: 'downloading_model'; downloaded: number; total: number } | { stage: 'installing_runtime' };
 export type UpdateStatus = { status: 'current' } | { status: 'ready'; version: string };
-export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode }
+export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode; folder: string | null }
 
 export const api = {
   list: () => invoke<Summary[]>('list_projects'),
+  folders: () => invoke<string[]>('list_folders'),
+  createFolder: (name: string) => invoke<string[]>('create_folder', { name }),
+  moveToFolder: (id: string, folder: string | null) => invoke<void>('move_to_folder', { id, folder }),
+  duplicate: (id: string) => invoke<string>('duplicate_project', { id }),
+  deleteProject: (id: string) => invoke<void>('delete_project', { id }),
+  deletedProjects: () => invoke<DeletedProject[]>('list_deleted_projects'),
+  restoreProject: (id: string) => invoke<string>('restore_project', { id }),
   project: (id: string) => invoke<Detail>('get_project', { id }),
   import: (request: ImportRequest) => invoke<Detail>('import_video', { request }),
   run: (id: string, action: Action, refresh: boolean) => invoke<Detail>('process_project', { id, action, refresh }),
@@ -73,6 +82,8 @@ export const api = {
   keys: () => invoke<[boolean, boolean]>('key_status'),
   key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),
   reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
+  preparePreview: (id: string, dubbed: boolean) => invoke<string>('prepare_video_preview', { id, dubbed }),
+  openVideo: (id: string, dubbed: boolean) => invoke<void>('open_project_video', { id, dubbed }),
   export: (id: string, destination: string) => invoke<void>('export_copy', { id, destination }),
   tools: () => invoke<string>('update_tools'),
   stageUpdate: () => invoke<UpdateStatus>('stage_app_update'),
@@ -81,6 +92,7 @@ export const api = {
 
 export const title: Record<Stage, string> = {
   imported: 'Ready to dub', extracting: 'Preparing audio', transcribing: 'Transcribing',
+  preparing_soundtrack: 'Preparing audio separation', separating_soundtrack: 'Separating audio layers', soundtrack_ready: 'Audio layers ready',
   transcript_ready: 'Transcript ready', translating: 'Translating', translation_ready: 'Translation ready',
   synthesizing: 'Generating voices', preparing_separator: 'Preparing soundtrack tools', separating_audio: 'Separating music and effects', rendering: 'Rendering final video', complete: 'Completed',
 };

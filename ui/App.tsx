@@ -5,18 +5,19 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Captions, Check, ChevronDown, Clapperboard,
-  Crown, Folder, FolderOpen, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
-  MoreHorizontal, Play, Plus, Search, Settings2, Square, Upload, Video, X, Zap,
+  Copy, Crown, ExternalLink, Folder, FolderOpen, FolderPlus, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
+  MoreHorizontal, Play, Plus, Search, Settings2, Square, Trash2, Upload, Video, X, Zap,
 } from 'lucide-react';
 import { ModelFields, recommendedModels } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
-import { api, asset, duration, title, usd, type Action, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
+import { api, asset, duration, title, usd, type Action, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
 type Page = 'Home' | 'Projects' | 'Voices' | 'Presets' | 'Settings';
 const nav = [{ name: 'Home', icon: House }, { name: 'Projects', icon: Folder }, { name: 'Voices', icon: Mic }, { name: 'Presets', icon: Layers }, { name: 'Settings', icon: Settings2 }] as const;
 const guide = [
+  { icon: Layers, title: 'Separate Audio', description: 'Keep music and effects for the final mix' },
   { icon: AudioLines, title: 'Transcribe', description: 'Convert speech to text with speaker detection' },
   { icon: Languages, title: 'Translate', description: 'Turn the transcript into natural Swahili' },
   { icon: Mic, title: 'Generate Voices', description: 'Create realistic Swahili voices (multi-speaker)' },
@@ -50,7 +51,7 @@ function ProjectThumb({ item }: { item: Summary }) {
   </div>;
 }
 
-function ProjectRows({ projects, go, reveal, jobs }: { projects: Summary[]; go: (id: string) => void; reveal: (id: string) => void; jobs: Record<string, Action> }) {
+function ProjectRows({ projects, go, more, jobs }: { projects: Summary[]; go: (id: string) => void; more: (item: Summary) => void; jobs: Record<string, Action> }) {
   return <div className="project-rows">
     {projects.map(item => {
       const { progress } = item;
@@ -68,21 +69,21 @@ function ProjectRows({ projects, go, reveal, jobs }: { projects: Summary[]; go: 
         {item.cost.stages && Object.values(item.cost.stages).some(stage => stage.requests > 0) &&
           <span className="row-cost" title="Recorded API cost">{item.cost.unknown_requests > 0 ? 'From ' : ''}{usd(item.cost.recorded_subtotal_usd)}</span>}
         {progress.stage === 'complete' && <span className="complete-badge">Completed</span>}
-        <button className="icon-button" aria-label={`Show ${item.name} in folder`} title="Show in folder" onClick={() => reveal(item.id)}><MoreHorizontal size={21}/></button>
+        <button className="icon-button" aria-label={`Actions for ${item.name}`} title="Project actions" onClick={() => more(item)}><MoreHorizontal size={21}/></button>
       </div>;
     })}
   </div>;
 }
 
-function Home({ choose, projects, go, all, reveal, dragging, jobs }: {
+function Home({ choose, projects, go, all, more, dragging, jobs }: {
   choose: () => void; projects: Summary[]; go: (id: string) => void; all: () => void;
-  reveal: (id: string) => void; dragging: boolean; jobs: Record<string, Action>;
+  more: (item: Summary) => void; dragging: boolean; jobs: Record<string, Action>;
 }) {
   return <main className="home">
     <section className="hero">
       <div className="hero-copy">
         <h1>Turn Any Video into<br/>Swahili Dubbing</h1>
-        <p>Transcribe <span>·</span> Translate <span>·</span> Generate Voices <span>·</span> Export</p>
+        <p>Separate Audio <span>·</span> Transcribe <span>·</span> Translate <span>·</span> Dub <span>·</span> Export</p>
       </div>
       <div className="hero-art" aria-hidden="true">
         <div className="clapper"><div/><span><Play size={40} fill="currentColor" strokeWidth={1}/></span></div>
@@ -100,7 +101,7 @@ function Home({ choose, projects, go, all, reveal, dragging, jobs }: {
         </section>
         <section className="recent">
           <div className="section-title"><h2>Recent Projects</h2><button className="text-button" onClick={all}>See All <ArrowRight size={17}/></button></div>
-          {projects.length ? <ProjectRows projects={projects.slice(0, 3)} go={go} reveal={reveal} jobs={jobs}/> :
+          {projects.length ? <ProjectRows projects={projects.slice(0, 3)} go={go} more={more} jobs={jobs}/> :
             <div className="empty-row"><FolderOpen size={24}/><span>Your recent projects will appear here.</span></div>}
         </section>
       </div>
@@ -127,7 +128,74 @@ function Modal({ title: heading, close, children }: { title: string; close: () =
   </dialog>;
 }
 
-function ImportDialog({ request, close, submit }: { request: ImportRequest; close: () => void; submit: (value: ImportRequest) => Promise<void> }) {
+function FolderDialog({ close, create }: { close: () => void; create: (name: string) => Promise<void> }) {
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try { await create(name.trim()); } catch (failure) { setError(String(failure)); } finally { setBusy(false); }
+  }
+  return <Modal title="New project folder" close={() => { if (!busy) close(); }}>
+    <form className="form" onSubmit={submit}>
+      <label>Folder name<input required autoFocus maxLength={80} value={name} onChange={event => setName(event.target.value)}/></label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="form-actions"><button type="button" className="button secondary" disabled={busy} onClick={close}>Cancel</button>
+        <button className="button primary" disabled={busy || !name.trim()}>Create folder</button></div>
+    </form>
+  </Modal>;
+}
+
+function ProjectActions({ project, folders, running, close, onChanged, openCopy }: {
+  project: Summary; folders: string[]; running: boolean; close: () => void; onChanged: () => void; openCopy: (id: string) => void;
+}) {
+  const [folder, setFolder] = useState(project.folder ?? '');
+  const [pending, setPending] = useState('');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState('');
+  async function act(label: string, action: () => Promise<void>) {
+    setPending(label);
+    setError('');
+    try { await action(); close(); } catch (failure) { setError(String(failure)); } finally { setPending(''); }
+  }
+  return <Modal title={confirmDelete ? 'Delete project?' : project.name} close={() => { if (!pending) close(); }}>
+    <div className="form">
+      {confirmDelete ? <>
+        <p>Move {project.name} to Recently deleted. You can restore the project from there.</p>
+        <div className="form-actions">
+          <button className="button secondary" disabled={!!pending} onClick={() => { setConfirmDelete(false); setError(''); }}>Cancel</button>
+          <button className="button danger" disabled={!!pending || running} onClick={() => void act('delete', async () => { await api.deleteProject(project.id); onChanged(); })}>
+            <Trash2 size={17}/> {pending === 'delete' ? 'Deleting…' : 'Delete project'}
+          </button>
+        </div>
+      </> : <>
+        <div className="project-action-buttons">
+          <button className="button secondary" disabled={!!pending} onClick={() => void act('reveal', () => api.reveal(project.id))}><FolderOpen size={17}/> Show in folder</button>
+          <button className="button secondary" disabled={!!pending || running} onClick={() => void act('duplicate', async () => {
+            const id = await api.duplicate(project.id);
+            onChanged();
+            openCopy(id);
+          })}><Copy size={17}/> {pending === 'duplicate' ? 'Duplicating…' : 'Duplicate'}</button>
+        </div>
+        {(folders.length > 0 || project.folder) && <div className="move-folder">
+          <label>Project folder<select value={folder} disabled={!!pending || running} onChange={event => setFolder(event.target.value)}>
+            <option value="">No folder</option>{folders.map(value => <option key={value} value={value}>{value}</option>)}
+            {project.folder && !folders.includes(project.folder) && <option value={project.folder}>{project.folder}</option>}
+          </select></label>
+          <button className="button secondary" disabled={!!pending || running || folder === (project.folder ?? '')}
+            onClick={() => void act('move', async () => { await api.moveToFolder(project.id, folder || null); onChanged(); })}>Move project</button>
+        </div>}
+        {running && <p>Editing actions are available after the current job finishes.</p>}
+        <div className="form-actions"><button className="button danger-outline" disabled={!!pending || running} onClick={() => { setError(''); setConfirmDelete(true); }}><Trash2 size={17}/> Delete project</button></div>
+      </>}
+      {error && <p className="error" role="alert">{error}</p>}
+    </div>
+  </Modal>;
+}
+
+function ImportDialog({ request, folders, close, submit }: { request: ImportRequest; folders: string[]; close: () => void; submit: (value: ImportRequest) => Promise<void> }) {
   const [draft, setDraft] = useState(request);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -139,6 +207,9 @@ function ImportDialog({ request, close, submit }: { request: ImportRequest; clos
     <form className="form" onSubmit={onSubmit}>
       <div className="file-label"><Video size={19}/><span>{draft.source.split(/[/\\]/).at(-1)}</span></div>
       <label>Project name<input required maxLength={80} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })}/></label>
+      {folders.length > 0 && <label>Folder<select value={draft.folder ?? ''} onChange={event => setDraft({ ...draft, folder: event.target.value || null })}>
+        <option value="">No folder</option>{folders.map(folder => <option key={folder} value={folder}>{folder}</option>)}
+      </select></label>}
       <div className="form-grid"><label>Source language<input required value={draft.source_language} onChange={e => setDraft({ ...draft, source_language: e.target.value })}/></label>
       <label>Target language<input required value={draft.target_language} onChange={e => setDraft({ ...draft, target_language: e.target.value })}/></label></div>
       <div className="field-label">Dubbing workflow<ModeSwitch mode={draft.workflow} change={workflow => setDraft({ ...draft, workflow })}/></div>
@@ -193,31 +264,61 @@ function CostPanel({ item }: { item: Summary }) {
 }
 
 function VideoPreview({ detail, seek }: { detail: Detail; seek: number | null }) {
-  const [kind, setKind] = useState<'original' | 'dubbed' | undefined>();
-  const [failure, setFailure] = useState('');
-  const mediaRef = useRef<HTMLVideoElement>(null);
-  const selected = kind ?? (detail.export ? 'dubbed' : 'original');
+  const [kind, setKind] = useState<'original' | 'dubbed'>('original');
+  const selected = kind === 'dubbed' && detail.export ? 'dubbed' : 'original';
   const path = selected === 'dubbed' && detail.export ? detail.export : detail.original;
   const previewVersion = selected === 'dubbed' && detail.summary.progress.stage === 'complete' ? detail.summary.updated_at : 0;
-  useEffect(() => {
-    setFailure('');
-  }, [path, previewVersion]);
-  useEffect(() => {
-    if (seek !== null && mediaRef.current && !failure) {
-      mediaRef.current.currentTime = seek / 1000;
-    }
-  }, [seek, failure]);
+  const [openError, setOpenError] = useState('');
   return <div className="preview">
     <div className="preview-toolbar"><span><Video size={17}/> Preview</span><div>
       <button aria-pressed={selected === 'original'} onClick={() => setKind('original')}>Original</button>
       <button disabled={!detail.export} aria-pressed={selected === 'dubbed'} onClick={() => setKind('dubbed')}>Dubbed</button>
+      <button aria-label={`Open ${selected} video in system player`} title="Open in system player" onClick={() => {
+        setOpenError('');
+        void api.openVideo(detail.summary.id, selected === 'dubbed').catch(error => setOpenError(String(error)));
+      }}><ExternalLink size={16}/></button>
     </div></div>
+    {openError && <p className="error" role="alert">{openError}</p>}
     <div className="video-stage">
-      {failure ? <div className="preview-fallback"><Clapperboard size={42}/><p>{failure}</p></div> :
-        <video key={`${path}:${previewVersion}`} ref={mediaRef} controls preload="metadata" src={`${asset(path)}?v=${previewVersion}`} poster={detail.summary.thumbnail ? asset(detail.summary.thumbnail) : undefined}
-          onError={() => setFailure('This video format can be processed. Preview the exported MP4 here.')}/>}
+      <VideoPlayer key={`${path}:${previewVersion}`} path={path} version={previewVersion} seek={seek}
+        poster={detail.summary.thumbnail} project={detail.summary.id} dubbed={selected === 'dubbed'}/>
     </div>
   </div>;
+}
+
+function VideoPlayer({ path, version, seek, poster, project, dubbed }: {
+  path: string; version: number; seek: number | null; poster: string | null; project: string; dubbed: boolean;
+}) {
+  const [proxy, setProxy] = useState<string>();
+  const [preparing, setPreparing] = useState(false);
+  const [failure, setFailure] = useState('');
+  const media = useRef<HTMLVideoElement>(null);
+  const attempted = useRef(false);
+  useEffect(() => {
+    if (seek !== null && media.current && media.current.readyState > 0) media.current.currentTime = seek / 1000;
+  }, [seek]);
+  async function onPlaybackError() {
+    if (proxy) {
+      setFailure('This video couldn’t play here. Open it in your system player.');
+    } else if (!attempted.current) {
+      attempted.current = true;
+      setPreparing(true);
+      try {
+        setProxy(await api.preparePreview(project, dubbed));
+      } catch {
+        setFailure('A compatible preview couldn’t be prepared. Open the video in your system player.');
+      } finally {
+        setPreparing(false);
+      }
+    }
+  }
+  if (preparing || failure) return <div className="preview-fallback" role="status">
+    {preparing ? <LoaderCircle className="spin" size={28}/> : <Video size={28}/>}
+    <p>{failure || 'Preparing a compatible preview of this video…'}</p>
+  </div>;
+  return <video ref={media} controls playsInline preload="metadata" src={`${asset(proxy ?? path)}?v=${version}`}
+    poster={poster ? asset(poster) : undefined} onError={() => void onPlaybackError()}
+    onLoadedMetadata={event => { if (seek !== null) event.currentTarget.currentTime = seek / 1000; }}/>;
 }
 
 function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: () => void; saveModels: (models: ModelConfig | null) => Promise<Detail> }) {
@@ -242,7 +343,7 @@ function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: (
 }
 
 const soundtrackCopy: Record<Detail['soundtrack'], string> = {
-  automatic: 'BandIt keeps the music and effects under your new voices.',
+  automatic: 'BandIt separates the audio before transcription so the dub can keep the music and effects.',
   separated: 'Music and effects are saved and ready to reuse.',
   provided: 'Your music and effects track will be used.',
   original: 'The original audio is kept when there’s no dialogue.',
@@ -261,7 +362,9 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const [refresh, setRefresh] = useState(false);
   const { summary, transcript, translations, translation_ready } = detail;
   const { progress } = summary;
-  const soundtrackStage = progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
+  const firstSoundtrackStage = progress.stage === 'preparing_soundtrack' || progress.stage === 'separating_soundtrack';
+  const soundtrackStage = firstSoundtrackStage || progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
+  const audioReady = detail.soundtrack !== 'automatic';
   const soundtrackError = !busy && soundtrackStage && progress.last_error;
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
   const wait = busy ? progress.rate_limit : null;
@@ -327,7 +430,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
               : `${title[progress.stage]}${busy && progress.total > 0 ? ` · ${percent}%` : ''}`}</span>
           </div>
           {busy && progress.total > 0 && <progress className="workflow-progress" aria-label={title[progress.stage]} value={progress.completed} max={progress.total}/>}
-          {busy && soundtrackStage && <p className="workflow-hint">{progress.stage === 'preparing_separator'
+          {busy && soundtrackStage && <p className="workflow-hint">{progress.stage === 'preparing_separator' || progress.stage === 'preparing_soundtrack'
             ? 'The first run may download the local model and runtime.'
             : 'BandIt is separating the original track on this device.'}</p>}
           {soundtrackError ? <div className="soundtrack-error">
@@ -338,9 +441,10 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
           {soundtrackError && detail.can_render_saved ? <button className="button primary run-button" onClick={() => run('render', false)}><Play size={17}/> Retry soundtrack and render</button>
             : summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={!!busy} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
             <div className="step-buttons">
-              <button className="button secondary" disabled={!!busy} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
-              <button className="button secondary" disabled={!!busy || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
-              <button className="button primary" disabled={!!busy || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
+              <button className={`button ${audioReady ? 'secondary' : 'primary'}`} disabled={!!busy || audioReady} onClick={() => run('separate', false)}><Layers size={18}/> Separate audio layers {audioReady && <Check size={17}/>}</button>
+              <button className="button secondary" disabled={!!busy || !audioReady} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
+              <button className="button secondary" disabled={!!busy || !audioReady || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
+              <button className="button primary" disabled={!!busy || !audioReady || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
             </div>}
           {detail.can_render_saved && !soundtrackError && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
         </section>
@@ -432,6 +536,13 @@ const initialPreferences: Preferences = { source: 'auto', target: 'Swahili', wor
 export function App() {
   const [page, setPage] = useState<Page>('Home');
   const [projects, setProjects] = useState<Summary[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
+  const [folder, setFolder] = useState<string | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [projectActions, setProjectActions] = useState<Summary>();
+  const [showDeleted, setShowDeleted] = useState(false);
+  const [deleted, setDeleted] = useState<DeletedProject[]>();
+  const [restoring, setRestoring] = useState<string>();
   const [active, setActive] = useState<string>();
   const [returnProject, setReturnProject] = useState<string>();
   const [detail, setDetail] = useState<Detail>();
@@ -498,6 +609,7 @@ export function App() {
   useEffect(() => {
     if (!isTauri()) return;
     void updateList().catch(error => notify(String(error)));
+    void api.folders().then(setFolders).catch(error => notify(String(error)));
     void api.preferences().then(setPreferences).catch(error => notify(String(error)));
   }, [notify, updateList]);
 
@@ -523,8 +635,9 @@ export function App() {
   const prepare = useCallback((path: string) => {
     const file = path.split(/[/\\]/).pop() || 'Untitled video';
     const name = file.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*]/g, ' ').trim().slice(0, 80);
-    setImporting({ source: path, name: name || 'Untitled video', source_language: preferences.source, target_language: preferences.target, workflow: preferences.workflow });
-  }, [preferences]);
+    setImporting({ source: path, name: name || 'Untitled video', source_language: preferences.source, target_language: preferences.target,
+      workflow: preferences.workflow, folder: page === 'Projects' && !showDeleted ? folder : null });
+  }, [preferences, page, showDeleted, folder]);
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
@@ -563,6 +676,24 @@ export function App() {
     activeRef.current = id;
     void api.project(id).then(value => { if (activeRef.current === id) setDetail(value); }).catch(error => notify(String(error)));
   }
+  function openDeleted() {
+    setShowDeleted(true);
+    setDeleted(undefined);
+    void api.deletedProjects().then(setDeleted).catch(error => { setDeleted([]); notify(String(error)); });
+  }
+  async function restore(id: string) {
+    setRestoring(id);
+    try {
+      await api.restoreProject(id);
+      setDeleted(items => items?.filter(item => item.id !== id));
+      await updateList();
+      notify('Project restored.');
+    } catch (error) {
+      notify(String(error));
+    } finally {
+      setRestoring(undefined);
+    }
+  }
   async function importProject(request: ImportRequest) {
     const value = await api.import(request);
     setImporting(undefined);
@@ -581,7 +712,8 @@ export function App() {
     setJobs(previous => ({ ...previous, [id]: action }));
     void api.run(id, action, refreshDialogue).then(value => {
       if (activeRef.current === id) setDetail(value);
-      if (value.summary.progress.stage === 'complete') notify('Dubbed video is ready.');
+      if (action === 'separate') notify('Audio layers are ready.');
+      else if (value.summary.progress.stage === 'complete') notify('Dubbed video is ready.');
     }).catch(error => notify(String(error))).finally(() => {
       setJobs(previous => Object.fromEntries(Object.entries(previous).filter(([project]) => project !== id)));
       void refresh().catch(() => {});
@@ -594,7 +726,7 @@ export function App() {
     } catch (error) { notify(String(error)); }
   }
   const reveal = (id: string) => void api.reveal(id).catch(error => notify(String(error)));
-  const filtered = projects.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const filtered = projects.filter(item => (!folder || item.folder === folder) && item.name.toLowerCase().includes(query.trim().toLowerCase()));
 
   return <div className="app-frame">
     <WindowBar/>
@@ -611,16 +743,41 @@ export function App() {
             setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
             openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
             <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
-          : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject} all={() => navigate('Projects')} reveal={reveal} dragging={dragging} jobs={jobs}/>
-          : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button></div>
+          : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject}
+            all={() => { setShowDeleted(false); setFolder(null); navigate('Projects'); }} more={setProjectActions} dragging={dragging} jobs={jobs}/>
+          : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><div className="heading-actions">
+            <button className="button secondary" onClick={() => setCreatingFolder(true)}><FolderPlus size={18}/> New folder</button>
+            <button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button>
+          </div></div>
+            <nav className="project-filters" aria-label="Project folders">
+              <button aria-pressed={!showDeleted && folder === null} onClick={() => { setShowDeleted(false); setFolder(null); }}>All projects</button>
+              {folders.map(value => <button key={value} aria-pressed={!showDeleted && folder === value} onClick={() => { setShowDeleted(false); setFolder(value); }}><Folder size={16}/> {value}</button>)}
+              <button aria-pressed={showDeleted} onClick={openDeleted}><Trash2 size={16}/> Recently deleted</button>
+            </nav>
+            {showDeleted ? deleted?.length ? <div className="project-rows">
+              {deleted.map(item => <div className="deleted-project" key={item.id}>
+                <span>{item.name}</span><button className="button secondary" disabled={!!restoring} onClick={() => void restore(item.id)}>{restoring === item.id ? 'Restoring…' : 'Restore'}</button>
+              </div>)}
+            </div> : <div className="empty-row"><Trash2 size={24}/> {deleted ? 'No recently deleted projects.' : 'Loading recently deleted projects…'}</div> : <>
               <label className="search"><Search size={18}/><input placeholder="Search projects" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}/></label>
-              {filtered.length ? <ProjectRows projects={filtered} go={openProject} reveal={reveal} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query ? 'No matching projects.' : 'Import a video to create a project.'}</div>}</main>
+              {filtered.length ? <ProjectRows projects={filtered} go={openProject} more={setProjectActions} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query.trim() ? 'No matching projects.' : folder ? 'Import a video or move a project into this folder.' : 'Import a video to create a project.'}</div>}
+            </>}
+          </main>
           : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify} bandit={bandit}
               backToProject={returnProject ? () => openProject(returnProject) : undefined}
               appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing || bandit.pending === 'install', error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
       </div>
     </div>
-    {importing && <ImportDialog key={importing.source} request={importing} close={() => setImporting(undefined)} submit={importProject}/>}
+    {importing && <ImportDialog key={importing.source} request={importing} folders={folders} close={() => setImporting(undefined)} submit={importProject}/>}
+    {creatingFolder && <FolderDialog close={() => setCreatingFolder(false)} create={async name => {
+      setFolders(await api.createFolder(name));
+      setShowDeleted(false);
+      setFolder(name);
+      setQuery('');
+      setCreatingFolder(false);
+    }}/>}
+    {projectActions && <ProjectActions key={projectActions.id} project={projectActions} folders={folders} running={!!jobs[projectActions.id]}
+      close={() => setProjectActions(undefined)} onChanged={() => void updateList().catch(error => notify(String(error)))} openCopy={openProject}/>}
     {keys && <KeysDialog close={() => setKeys(false)}/>}
     {message && <div className="toast" role="status"><span>{message}</span><button className="icon-button" aria-label="Dismiss notification" onClick={() => setMessage('')}><X size={17}/></button></div>}
   </div>;

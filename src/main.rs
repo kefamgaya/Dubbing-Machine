@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
                 (_, Some(through), _) => RunMode::Through(through),
                 (_, _, Workflow::Automatic) => RunMode::Through(Through::Export),
                 (_, _, Workflow::Manual) => bail!(
-                    "Manual workflow requires --stage transcribe, --stage translate, or --stage dub. Use --through export for a full run."
+                    "Manual workflow requires --stage separate, --stage transcribe, --stage translate, or --stage dub. Use --through export for a full run."
                 ),
             };
             let media = if mode.needs_media() {

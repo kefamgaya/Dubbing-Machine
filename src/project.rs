@@ -61,11 +61,14 @@ pub struct Progress {
     pub rate_limit: Option<crate::rate_limit::Wait>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     #[default]
     Imported,
+    PreparingSoundtrack,
+    SeparatingSoundtrack,
+    SoundtrackReady,
     Extracting,
     Transcribing,
     TranscriptReady,
@@ -194,13 +197,12 @@ pub fn validate_transcript(segments: &mut [Segment], duration_ms: u64) -> Result
     Ok(())
 }
 
-fn validate_project_name(name: &str) -> Result<()> {
+pub fn validate_project_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 100
             && name.trim() == name
-            && name != "."
-            && name != ".."
+            && !name.starts_with('.')
             && !name.ends_with('.')
             && !name
                 .chars()
