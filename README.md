@@ -46,6 +46,8 @@ Use **Projects → New folder** to organize the library. The project actions men
 
 The preview opens the original video first. If the built-in player needs a compatible format, the app creates a local preview copy. **Open in system player** opens the actual source or dubbed file.
 
+Open **Projects → Batch dubbing** to select a local folder of video files or queue unfinished projects in the selected library folder. Review the queue, then select **Start batch**. Dubbing Machine runs one video at a time, saves queue progress locally, and continues past individual failures. You can pause after the current video, resume, or retry failed videos. The CPU icon above **API Keys** shows live system CPU and RAM usage.
+
 ### Voices and models
 
 During transcription, AI suggests a Gemini voice for each detected speaker using audible cues such as masculine or feminine vocal presentation. Unclear matches use the fallback voice. Open **Voices** to review matches or override them. Older transcripts can gain voice suggestions by enabling **Refresh saved dialogue with selected models** and running **Transcribe** again.

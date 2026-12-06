@@ -23,7 +23,9 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 mod app_updates;
+mod batch;
 mod project_library;
+mod system_usage;
 use app_updates::{AppUpdates, allow_work};
 
 type Ipc<T> = std::result::Result<T, String>;
@@ -114,6 +116,7 @@ struct ProjectPreferences {
     workflow: Option<Workflow>,
     models: Option<ModelConfig>,
     folder: Option<String>,
+    batch_item: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -421,50 +424,63 @@ async fn import_video(
 ) -> Ipc<Detail> {
     ipc(async {
         let _work = allow_work(&updates)?;
-        project_library::validate_folder(&library, request.folder.as_deref())?;
-        let source = PathBuf::from(request.source);
-        ensure!(
-            source.is_absolute() && source.is_file(),
-            "Choose a local video file"
-        );
         let tools = ToolManager::new(&library.data).resolve(false).await?;
-        let path = project::import(
-            &tools,
-            &library.root,
-            request.name.trim(),
-            &source,
-            request.source_language.trim(),
-            request.target_language.trim(),
-        )
-        .await?;
-        let _project = project::lock(&path)?;
-        storage::save(
-            &path.join("desktop.json"),
-            &ProjectPreferences {
-                workflow: Some(request.workflow),
-                models: None,
-                folder: request.folder,
-            },
-        )?;
-        let project = project::open(&path)?;
-        let image = path.join("thumbnail.jpg");
-        if let Ok(staging) = tempfile::tempdir_in(&path) {
-            let temporary = staging.path().join("thumbnail.jpg");
-            if media::thumbnail(
-                &tools,
-                &path.join(&project.original),
-                &temporary,
-                project.duration_ms,
-            )
-            .await
-            .is_ok()
-            {
-                let _ = storage::copy(&temporary, &image);
-            }
-        }
+        let path = import_project(&library, &tools, request, None).await?;
         detail(&app, &library, &path)
     }
     .await)
+}
+
+async fn import_project(
+    library: &Library,
+    tools: &dubbing_machine::tools::MediaTools,
+    request: ImportRequest,
+    batch_item: Option<String>,
+) -> Result<PathBuf> {
+    project_library::validate_folder(library, request.folder.as_deref())?;
+    let source = PathBuf::from(request.source);
+    ensure!(
+        source.is_absolute() && source.is_file(),
+        "Choose a local video file"
+    );
+    let path = project::import_with_metadata(
+        tools,
+        &library.root,
+        request.name.trim(),
+        &source,
+        request.source_language.trim(),
+        request.target_language.trim(),
+        |path| {
+            storage::save(
+                &path.join("desktop.json"),
+                &ProjectPreferences {
+                    workflow: Some(request.workflow),
+                    models: None,
+                    folder: request.folder,
+                    batch_item,
+                },
+            )
+        },
+    )
+    .await?;
+    let _project = project::lock(&path)?;
+    let project = project::open(&path)?;
+    let image = path.join("thumbnail.jpg");
+    if let Ok(staging) = tempfile::tempdir_in(&path) {
+        let temporary = staging.path().join("thumbnail.jpg");
+        if media::thumbnail(
+            tools,
+            &path.join(&project.original),
+            &temporary,
+            project.duration_ms,
+        )
+        .await
+        .is_ok()
+        {
+            let _ = storage::copy(&temporary, &image);
+        }
+    }
+    Ok(path)
 }
 
 #[derive(Deserialize)]
@@ -490,43 +506,49 @@ async fn process_project(
     ipc(async {
         let _work = allow_work(&updates)?;
         let path = library.project(&id)?;
-        let manager = ToolManager::new(&library.data);
-        if matches!(action, Action::Render) {
-            let tools = manager.resolve(false).await?;
-            pipeline::render_with_device(&path, &tools, library.settings()?.bandit_device).await?;
-        } else {
-            let run_mode = match action {
-                Action::Automatic => RunMode::Through(Through::Export),
-                Action::Separate => RunMode::Only(ManualStage::Separate),
-                Action::Transcribe => RunMode::Only(ManualStage::Transcribe),
-                Action::Translate => RunMode::Only(ManualStage::Translate),
-                Action::Dub => RunMode::Only(ManualStage::Dub),
-                Action::Render => unreachable!(),
-            };
-            let tools = if run_mode.needs_media() {
-                Some(manager.resolve(false).await?)
-            } else {
-                None
-            };
-            let mut settings = library.settings()?;
-            let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
-            if let Some(models) = prefs.models {
-                models.apply(&mut settings)?;
-            }
-            let provider = CloudInference::new(&settings, false)?.with_retry_progress(&path);
-            pipeline::run_with_refresh(
-                &path,
-                &settings,
-                &provider,
-                run_mode,
-                tools.as_ref(),
-                refresh,
-            )
-            .await?;
-        }
+        process_path(&library, &path, action, refresh, None).await?;
         detail(&app, &library, &path)
     }
     .await)
+}
+
+async fn process_path(
+    library: &Library,
+    path: &Path,
+    action: Action,
+    refresh: bool,
+    ready_tools: Option<&dubbing_machine::tools::MediaTools>,
+) -> Result<()> {
+    let manager = ToolManager::new(&library.data);
+    if matches!(action, Action::Render) {
+        let tools = manager.resolve(false).await?;
+        pipeline::render_with_device(path, &tools, library.settings()?.bandit_device).await?;
+    } else {
+        let run_mode = match action {
+            Action::Automatic => RunMode::Through(Through::Export),
+            Action::Separate => RunMode::Only(ManualStage::Separate),
+            Action::Transcribe => RunMode::Only(ManualStage::Transcribe),
+            Action::Translate => RunMode::Only(ManualStage::Translate),
+            Action::Dub => RunMode::Only(ManualStage::Dub),
+            Action::Render => unreachable!(),
+        };
+        let owned_tools;
+        let tools = match (run_mode.needs_media(), ready_tools) {
+            (true, None) => {
+                owned_tools = manager.resolve(false).await?;
+                Some(&owned_tools)
+            }
+            (_, tools) => tools,
+        };
+        let mut settings = library.settings()?;
+        let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
+        if let Some(models) = prefs.models {
+            models.apply(&mut settings)?;
+        }
+        let provider = CloudInference::new(&settings, false)?.with_retry_progress(path);
+        pipeline::run_with_refresh(path, &settings, &provider, run_mode, tools, refresh).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -951,12 +973,19 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppUpdates::default())
+        .manage(batch::BatchWorker::default())
+        .manage(system_usage::UsageMonitor::default())
         .setup(|app| {
             app.manage(Library::new()?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            batch::prepare_batch,
+            batch::batch_status,
+            batch::run_batch,
+            batch::pause_batch,
+            system_usage::system_usage,
             project_library::list_folders,
             project_library::create_folder,
             project_library::move_to_folder,

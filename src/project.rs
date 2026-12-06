@@ -89,6 +89,27 @@ pub async fn import(
     source_language: &str,
     target_language: &str,
 ) -> Result<PathBuf> {
+    import_with_metadata(
+        tools,
+        root,
+        name,
+        source,
+        source_language,
+        target_language,
+        |_| Ok(()),
+    )
+    .await
+}
+
+pub async fn import_with_metadata(
+    tools: &MediaTools,
+    root: &Path,
+    name: &str,
+    source: &Path,
+    source_language: &str,
+    target_language: &str,
+    write_metadata: impl FnOnce(&Path) -> Result<()> + Send,
+) -> Result<PathBuf> {
     validate_project_name(name)?;
     ensure!(
         !source_language.trim().is_empty() && !target_language.trim().is_empty(),
@@ -143,6 +164,7 @@ pub async fn import(
     storage::save(&path.join("speakers.json"), &Speakers::default())?;
     storage::save(&path.join("translation.json"), &Translation::default())?;
     storage::save(&path.join("usage.json"), &BTreeMap::<String, Usage>::new())?;
+    write_metadata(path)?;
     fs::rename(path, &destination)?;
     Ok(destination)
 }

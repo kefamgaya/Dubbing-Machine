@@ -19,6 +19,15 @@ export interface Summary {
   progress: Progress; thumbnail: string | null; exported: boolean; updated_at: number; workflow: Mode; cost: Cost;
 }
 export interface DeletedProject { id: string; name: string }
+export interface SystemUsage { cpu_percent: number | null; used_memory: number; total_memory: number }
+export type BatchInput = { kind: 'files'; path: string } | { kind: 'projects'; folder: string };
+export interface BatchItem {
+  name: string; project_id: string | null; status: 'pending' | 'processing' | 'complete' | 'failed'; error: string | null;
+}
+export interface BatchSnapshot {
+  running: boolean; pausing: boolean;
+  queue: { id: string; label: string; folder: string; languages: [string, string] | null; items: BatchItem[] } | null;
+}
 export interface Segment { id: number; start_ms: number; end_ms: number; speaker: string; text: string }
 export interface ModelConfig {
   transcription_provider: Provider;
@@ -63,6 +72,11 @@ export const api = {
   deleteProject: (id: string) => invoke<void>('delete_project', { id }),
   deletedProjects: () => invoke<DeletedProject[]>('list_deleted_projects'),
   restoreProject: (id: string) => invoke<string>('restore_project', { id }),
+  systemUsage: () => invoke<SystemUsage>('system_usage'),
+  batchStatus: () => invoke<BatchSnapshot>('batch_status'),
+  prepareBatch: (input: BatchInput) => invoke<BatchSnapshot>('prepare_batch', { input }),
+  runBatch: (retryFailed: boolean) => invoke<BatchSnapshot>('run_batch', { retryFailed }),
+  pauseBatch: () => invoke<void>('pause_batch'),
   project: (id: string) => invoke<Detail>('get_project', { id }),
   import: (request: ImportRequest) => invoke<Detail>('import_video', { request }),
   run: (id: string, action: Action, refresh: boolean) => invoke<Detail>('process_project', { id, action, refresh }),

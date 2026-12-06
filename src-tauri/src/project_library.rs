@@ -68,7 +68,7 @@ pub(super) fn move_to_folder(
     })())
 }
 
-fn available_name(parent: &Path, base: &str, suffix: &str) -> Result<String> {
+pub(super) fn available_name(parent: &Path, base: &str, suffix: &str) -> Result<String> {
     for index in 1..=10_000 {
         let postfix = if index == 1 {
             format!(" ({suffix})")
@@ -88,6 +88,22 @@ fn available_name(parent: &Path, base: &str, suffix: &str) -> Result<String> {
         }
     }
     anyhow::bail!("Could not create a unique project name")
+}
+
+pub(super) fn ensure_folder(library: &Library, name: String) -> Result<String> {
+    project::validate_project_name(&name)?;
+    let _library = project::lock(&library.root)?;
+    let mut folders = folders(library)?;
+    if let Some(folder) = folders
+        .iter()
+        .find(|folder| folder.to_lowercase() == name.to_lowercase())
+    {
+        return Ok(folder.clone());
+    }
+    folders.push(name.clone());
+    folders.sort_by_key(|folder| folder.to_lowercase());
+    storage::save(&library.root.join("folders.json"), &folders)?;
+    Ok(name)
 }
 
 fn copy_contents(source: &Path, destination: &Path, top_level: bool) -> Result<()> {
@@ -137,6 +153,13 @@ pub(super) async fn duplicate_project(
             let name = available_name(&projects, &id, "copy")?;
             let staging = tempfile::tempdir_in(&projects)?;
             copy_contents(&source, staging.path(), true)?;
+            let copied_preferences = staging.path().join("desktop.json");
+            if copied_preferences.is_file() {
+                let mut prefs: ProjectPreferences = storage::load(&copied_preferences)?;
+                if prefs.batch_item.take().is_some() {
+                    storage::save(&copied_preferences, &prefs)?;
+                }
+            }
             project.name = name.clone();
             storage::save(&staging.path().join("project.json"), &project)?;
             fs::rename(staging.path(), projects.join(&name))?;

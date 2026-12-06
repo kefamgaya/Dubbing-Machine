@@ -10,6 +10,8 @@ import {
 } from 'lucide-react';
 import { ModelFields, recommendedModels } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
+import { BatchDubbing, useBatchDubbing } from './BatchDubbing';
+import { SystemUsage } from './SystemUsage';
 import { api, asset, duration, title, usd, type Action, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
@@ -538,6 +540,7 @@ export function App() {
   const [projects, setProjects] = useState<Summary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [folder, setFolder] = useState<string | null>(null);
+  const [showBatch, setShowBatch] = useState(false);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [projectActions, setProjectActions] = useState<Summary>();
   const [showDeleted, setShowDeleted] = useState(false);
@@ -561,7 +564,12 @@ export function App() {
   const announcedVersion = useRef<string | undefined>(undefined);
   const activeRef = useRef<string | undefined>(undefined);
   const appContent = useRef<HTMLDivElement>(null);
-  const pollBusy = Object.keys(jobs).length > 0;
+  const batch = useBatchDubbing();
+  const batchProject = batch.running
+    ? batch.snapshot?.queue?.items.find(item => item.status === 'processing')?.project_id
+    : null;
+  const projectJobs: Record<string, Action> = batchProject ? { ...jobs, [batchProject]: 'automatic' } : jobs;
+  const pollBusy = Object.keys(jobs).length > 0 || batch.running;
 
   const notify = useCallback((value: string) => setMessage(value), []);
   const bandit = useBanditSetup(page === 'Settings', pollBusy, notify);
@@ -625,6 +633,11 @@ export function App() {
     const timer = window.setInterval(() => void refresh().catch(() => {}), 1000);
     return () => window.clearInterval(timer);
   }, [pollBusy, refresh]);
+
+  useEffect(() => {
+    if (!isTauri() || batch.running) return;
+    void refresh().catch(() => {});
+  }, [batch.running, refresh]);
 
   useEffect(() => {
     if (!message) return;
@@ -708,7 +721,7 @@ export function App() {
     }).catch(error => notify(String(error)));
   }
   function run(id: string, action: Action, refreshDialogue: boolean) {
-    if (jobs[id]) return;
+    if (projectJobs[id]) return;
     setJobs(previous => ({ ...previous, [id]: action }));
     void api.run(id, action, refreshDialogue).then(value => {
       if (activeRef.current === id) setDetail(value);
@@ -735,18 +748,24 @@ export function App() {
         <nav aria-label="Main navigation">{nav.map(({ name, icon: Icon }) =>
           <button key={name} className={page === name ? 'selected' : ''} aria-current={page === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={25}/> {name}</button>
         )}</nav>
-        <button className="api-keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
+        <div className="sidebar-footer">
+          <SystemUsage/>
+          <button className="api-keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
+        </div>
       </aside>
       <div className="app-content" ref={appContent}>
         {active ? detail?.summary.id === active ?
-          <Workspace key={active} detail={detail} busy={jobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
+          <Workspace key={active} detail={detail} busy={projectJobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
             setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
             openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
             <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
           : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject}
-            all={() => { setShowDeleted(false); setFolder(null); navigate('Projects'); }} more={setProjectActions} dragging={dragging} jobs={jobs}/>
+            all={() => { setShowDeleted(false); setFolder(null); navigate('Projects'); }} more={setProjectActions} dragging={dragging} jobs={projectJobs}/>
           : page === 'Projects' ? <main className="inner-page"><div className="page-heading"><h1>Projects</h1><div className="heading-actions">
             <button className="button secondary" onClick={() => setCreatingFolder(true)}><FolderPlus size={18}/> New folder</button>
+            <button className="button secondary" onClick={() => setShowBatch(true)}>
+              {batch.running ? <LoaderCircle className="spin" size={18}/> : <ListOrdered size={18}/>} Batch dubbing
+            </button>
             <button className="button primary" onClick={() => void choose()}><Plus size={18}/> Import video</button>
           </div></div>
             <nav className="project-filters" aria-label="Project folders">
@@ -760,7 +779,7 @@ export function App() {
               </div>)}
             </div> : <div className="empty-row"><Trash2 size={24}/> {deleted ? 'No recently deleted projects.' : 'Loading recently deleted projects…'}</div> : <>
               <label className="search"><Search size={18}/><input placeholder="Search projects" aria-label="Search projects" value={query} onChange={e => setQuery(e.target.value)}/></label>
-              {filtered.length ? <ProjectRows projects={filtered} go={openProject} more={setProjectActions} jobs={jobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query.trim() ? 'No matching projects.' : folder ? 'Import a video or move a project into this folder.' : 'Import a video to create a project.'}</div>}
+              {filtered.length ? <ProjectRows projects={filtered} go={openProject} more={setProjectActions} jobs={projectJobs}/> : <div className="empty-row"><FolderOpen size={24}/> {query.trim() ? 'No matching projects.' : folder ? 'Import a video or move a project into this folder.' : 'Import a video to create a project.'}</div>}
             </>}
           </main>
           : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify} bandit={bandit}
@@ -776,7 +795,12 @@ export function App() {
       setQuery('');
       setCreatingFolder(false);
     }}/>}
-    {projectActions && <ProjectActions key={projectActions.id} project={projectActions} folders={folders} running={!!jobs[projectActions.id]}
+    {showBatch && <Modal title="Batch dubbing" close={() => setShowBatch(false)}>
+      <BatchDubbing batch={batch} folder={showDeleted ? null : folder} projects={projects}
+        openProject={id => { setShowBatch(false); openProject(id); }}
+        onPrepared={() => void api.folders().then(setFolders).catch(error => notify(String(error)))}/>
+    </Modal>}
+    {projectActions && <ProjectActions key={projectActions.id} project={projectActions} folders={folders} running={!!projectJobs[projectActions.id]}
       close={() => setProjectActions(undefined)} onChanged={() => void updateList().catch(error => notify(String(error)))} openCopy={openProject}/>}
     {keys && <KeysDialog close={() => setKeys(false)}/>}
     {message && <div className="toast" role="status"><span>{message}</span><button className="icon-button" aria-label="Dismiss notification" onClick={() => setMessage('')}><X size={17}/></button></div>}
