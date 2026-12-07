@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostStage {
+    Separation,
     Transcription,
     Translation,
     Dubbing,
@@ -65,7 +66,7 @@ pub fn report(path: &Path) -> Result<CostReport> {
                 Some(cost) => total.reported_usd += cost,
                 None => total.unknown_requests += 1,
             },
-            Provider::Gemini => match price(entry.estimated_usd) {
+            Provider::Gemini | Provider::Byteplus => match price(entry.estimated_usd) {
                 Some(cost) => total.estimated_usd += cost,
                 None => total.unknown_requests += 1,
             },

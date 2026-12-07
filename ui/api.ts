@@ -1,7 +1,9 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 export type Mode = 'automatic' | 'manual';
-export type Provider = 'gemini' | 'open_router';
+export type InferenceProvider = 'gemini' | 'open_router';
+export type Provider = InferenceProvider | 'byteplus';
+export const providerName: Record<Provider, string> = { gemini: 'Gemini', open_router: 'OpenRouter', byteplus: 'BytePlus ModelArk' };
 export type Action = 'automatic' | 'separate' | 'transcribe' | 'translate' | 'dub' | 'render';
 export type Stage = 'imported' | 'preparing_soundtrack' | 'separating_soundtrack' | 'soundtrack_ready' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'preparing_separator' | 'separating_audio' | 'rendering' | 'complete';
 export interface Progress {
@@ -33,16 +35,18 @@ export interface BatchSnapshot {
 }
 export interface Segment { id: number; start_ms: number; end_ms: number; speaker: string; text: string }
 export interface ModelConfig {
-  transcription_provider: Provider;
+  separation_model: SeparationModel;
+  transcription_provider: InferenceProvider;
   gemini_transcription_model: string;
   openrouter_transcription_model: string;
-  translation_provider: Provider;
+  translation_provider: InferenceProvider;
   gemini_translation_model: string;
   translation_model: string;
-  speech_provider: Provider;
+  speech_provider: InferenceProvider;
   speech_model: string;
   openrouter_speech_model: string;
 }
+export type SeparationModel = 'bandit' | 'seed_audio';
 export interface VoiceMatch {
   voice: string;
   suggested_voice: string;
@@ -96,7 +100,7 @@ export const api = {
     onProgress.onmessage = progress;
     return invoke<BanditStatus>('install_bandit', { onProgress });
   },
-  keys: () => invoke<[boolean, boolean]>('key_status'),
+  keys: () => invoke<[boolean, boolean, boolean]>('key_status'),
   key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),
   reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
   preparePreview: (id: string, dubbed: boolean) => invoke<string>('prepare_video_preview', { id, dubbed }),

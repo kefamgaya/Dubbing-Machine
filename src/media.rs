@@ -98,6 +98,29 @@ pub async fn audio_chunk(
     .await
 }
 
+pub(crate) async fn soundtrack_chunk(
+    tools: &MediaTools,
+    source: &Path,
+    output: &Path,
+    start_ms: u64,
+    length_ms: u64,
+) -> Result<()> {
+    transcode(
+        tools,
+        source,
+        output,
+        &[
+            "-ss",
+            &seconds(start_ms),
+            "-af",
+            "apad",
+            "-t",
+            &seconds(length_ms),
+        ],
+    )
+    .await
+}
+
 pub async fn align_speech(
     tools: &MediaTools,
     source: &Path,
@@ -305,8 +328,8 @@ pub(crate) enum Soundtrack {
     Bed(PathBuf),
     Separated {
         original: PathBuf,
-        music: PathBuf,
-        effects: PathBuf,
+        background: PathBuf,
+        effects: Option<PathBuf>,
     },
 }
 
@@ -384,11 +407,14 @@ pub(crate) fn mix_timeline(
         Some(Soundtrack::Bed(path)) => (Some(WavReader::open(path)?), None),
         Some(Soundtrack::Separated {
             original,
-            music,
+            background,
             effects,
         }) => (
             Some(WavReader::open(original)?),
-            Some((WavReader::open(music)?, WavReader::open(effects)?)),
+            Some((
+                WavReader::open(background)?,
+                effects.map(WavReader::open).transpose()?,
+            )),
         ),
         None => (None, None),
     };
@@ -412,14 +438,20 @@ pub(crate) fn mix_timeline(
                 *target = f32::from(sample?);
             }
         }
-        if let Some((music, effects)) = stems.as_mut() {
-            let mut separated = music.samples::<f32>().zip(effects.samples::<f32>());
+        if let Some((background, effects)) = stems.as_mut() {
+            let mut background = background.samples::<f32>();
+            let mut effects = effects.as_mut().map(|reader| reader.samples::<f32>());
             for (offset, stereo) in block.chunks_exact_mut(2).enumerate() {
                 let gain = mask.gain(start + offset as u64);
                 for sample in stereo {
-                    let (music, effect) =
-                        separated.next().context("BandIt soundtrack ended early")?;
-                    let clean = (music? + effect?) * 32768.0;
+                    let clean = background
+                        .next()
+                        .context("Separated soundtrack ended early")??;
+                    let effect = match effects.as_mut() {
+                        Some(track) => track.next().context("Effects track ended early")??,
+                        None => 0.0,
+                    };
+                    let clean = (clean + effect) * 32768.0;
                     *sample += (clean - *sample) * gain;
                 }
             }

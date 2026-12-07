@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
                 .map(|path| storage::load_or_default(&path))
                 .transpose()?
                 .unwrap_or_default();
-            pipeline::render_with_device(&project, &tools, settings.bandit_device).await?;
+            pipeline::render_with_settings(&project, &tools, &settings).await?;
             print_status(&project)?;
         }
         Command::Status { project } => print_status(&project)?,

@@ -77,7 +77,7 @@ export function BanditSettings({ setup }: { setup: ReturnType<typeof useBanditSe
   return <section className="workspace-card preferences settings-card bandit-setup" aria-labelledby="bandit-heading">
     <div className="bandit-heading">
       <span className="model-icon" aria-hidden="true"><Layers size={20}/></span>
-      <div><h2 id="bandit-heading">Soundtrack separation</h2><p>Keep music and sound effects when replacing dialogue.</p></div>
+      <div><h2 id="bandit-heading">BandIt offline setup</h2><p>Install the local soundtrack separator.</p></div>
       {status && <span className={ready ? 'complete-badge' : 'bandit-status'}>{installing ? 'Setting up' : ready ? 'Ready offline' : 'Setup needed'}</span>}
     </div>
     <div className="bandit-controls">

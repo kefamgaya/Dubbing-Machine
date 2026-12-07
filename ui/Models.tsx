@@ -1,8 +1,9 @@
 import { useId } from 'react';
-import { AudioLines, Languages, Mic, RotateCcw } from 'lucide-react';
-import type { ModelConfig, Provider } from './api';
+import { AudioLines, Languages, Layers, Mic, RotateCcw } from 'lucide-react';
+import type { InferenceProvider, ModelConfig, SeparationModel } from './api';
 
 export const recommendedModels: ModelConfig = {
+  separation_model: 'bandit',
   transcription_provider: 'gemini',
   gemini_transcription_model: 'gemini-3.8-flash',
   openrouter_transcription_model: 'google/gemini-3.8-flash',
@@ -15,7 +16,7 @@ export const recommendedModels: ModelConfig = {
 };
 
 type ProviderKey = Extract<keyof ModelConfig, `${string}_provider`>;
-type ModelKey = Exclude<keyof ModelConfig, ProviderKey>;
+type ModelKey = Exclude<keyof ModelConfig, ProviderKey | 'separation_model'>;
 type Choice = [id: string, label: string];
 const options: Record<ModelKey, Choice[]> = {
   gemini_transcription_model: [
@@ -78,15 +79,26 @@ export function ModelFields({ value, change }: { value: ModelConfig; change: (mo
   const reset = () => change({ ...recommendedModels });
   return <section className="model-fields" aria-label="AI providers and models">
     <div className="card-title"><h2>Providers and models</h2><button type="button" className="text-button reset-models" onClick={reset}><RotateCcw size={14}/> Restore defaults</button></div>
+    <div className="model-row">
+      <span className="model-icon"><Layers size={20}/></span>
+      <div className="model-copy"><h3>Audio separation</h3><p>{value.separation_model === 'seed_audio'
+        ? 'Uploads source audio to BytePlus. Requires a ModelArk key and costs $0.05 per minute of each returned track.'
+        : 'Keep music and effects with the downloadable local model.'}</p></div>
+      <label>Separator<select value={value.separation_model} onChange={e =>
+        change({ ...value, separation_model: e.target.value as SeparationModel })}>
+        <option value="bandit">BandIt v2 · Local</option>
+        <option value="seed_audio">Seed Audio 1.5 · BytePlus</option>
+      </select></label>
+    </div>
     {stages.map(({ name, icon: Icon, description, provider, ...models }) => {
       const field = models[value[provider]];
-      function selectProvider(next: Provider) {
+      function selectProvider(next: InferenceProvider) {
         change({ ...value, [provider]: next, [field]: value[field].trim() || recommendedModels[field] });
       }
       return <div className="model-row" key={provider}>
         <span className="model-icon"><Icon size={20}/></span>
         <div className="model-copy"><h3>{name}</h3><p>{description}</p>
-          <label>Provider<select aria-label={`${name} provider`} value={value[provider]} onChange={e => selectProvider(e.target.value as Provider)}>
+          <label>Provider<select aria-label={`${name} provider`} value={value[provider]} onChange={e => selectProvider(e.target.value as InferenceProvider)}>
             <option value="gemini">Gemini</option><option value="open_router">OpenRouter</option>
           </select></label>
         </div>

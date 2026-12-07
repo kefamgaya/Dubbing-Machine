@@ -27,7 +27,7 @@ Open the Windows installer or the macOS disk image. On Linux, make the extracted
 
 1. Open **API Keys** and save your Gemini and OpenRouter keys. Dubbing Machine keeps keys in your OS credential store.
 2. Choose or drop a video on **Home**. Name the project and pick the source and target languages.
-3. Choose **Automatic** to run the full workflow, or **Step by step** to run **Transcribe → Translate → Dub and export**. In step-by-step mode, you can review dialogue and edit translations before speech generation.
+3. Choose **Automatic** to run the full workflow, or **Step by step** to run **Separate audio layers → Transcribe → Translate → Dub and render**. In step-by-step mode, you can review dialogue and edit translations before speech generation.
 4. Preview the result and choose **Export MP4**. The project also saves the original and translated SRT subtitle files.
 
 FFmpeg and FFprobe are selected from PATH when available. Otherwise, the app downloads and verifies both tools on first use. It checks managed installations for updates and keeps the working version if an update fails.
@@ -36,9 +36,11 @@ FFmpeg and FFprobe are selected from PATH when available. Otherwise, the app dow
 
 Audio separation comes first in the automatic workflow. In step-by-step mode, choose **Separate audio layers** before transcription. BandIt v2 separates the source soundtrack locally into dialogue, music, and effects. The export keeps the original audio between lines and mixes the music and effects under the new voices during each line. A supplied music-and-effects file at `audio/background.wav` takes priority. A video with no detected dialogue keeps its original soundtrack.
 
-In **Settings → Soundtrack separation**, choose a processing device and select **Download BandIt** to prepare it before dubbing. The multilingual model download is about 447 MB, plus the local runtime. The first render can also set it up automatically. After setup, separation works offline and adds zero API charges. CPU is the default. Windows and Linux x64 can use an optional NVIDIA CUDA runtime, which needs a larger download. BandIt can fall back to CPU when CUDA is unavailable or runs out of memory during inference.
+In **Settings → BandIt offline setup**, choose a processing device and select **Download BandIt** to prepare it before dubbing. The multilingual model download is about 447 MB, plus the local runtime. The first run can also set it up automatically. After setup, separation works offline and adds zero API charges. CPU is the default. Windows and Linux x64 can use an optional NVIDIA CUDA runtime, which needs a larger download. BandIt can fall back to CPU when CUDA is unavailable or runs out of memory during inference.
 
 The project keeps the three stereo stems under `audio/bandit-v2/` so you can **Re-render saved audio** without separating again or generating new voices. Interrupted separation resumes from the last completed audio block. The uncompressed stems use about 4.1 GB per hour of source audio. Separation can leave traces of the original voice or soften overlapping sounds. A clean music-and-effects track from the original editor gives the best result when available. [BandIt v2 source](https://github.com/kwatcharasupat/bandit-v2) · [Official model weights and CC BY-SA 4.0 license](https://zenodo.org/records/12701995) · [Inference runtime](https://github.com/openmirlab/bandit-infer)
+
+For **Seed Audio 1.5**, activate the model in BytePlus ModelArk and save your **BytePlus ModelArk** key in **API Keys**. Choose **Seed Audio 1.5 · BytePlus** under **Audio separation** in Settings or in the project's **Models** panel. The app sends the source audio directly to BytePlus, requesting a dialogue track and a combined music-and-effects track. Long videos are processed in overlapping chunks. Separation resumes from saved chunks, and the final background track is kept under `audio/seed-audio-1-5/` for local re-rendering. [BytePlus model setup](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seed-audio-1-5)
 
 ### Organize and preview projects
 
@@ -54,19 +56,20 @@ During transcription, AI suggests a Gemini voice for each detected speaker using
 
 | Stage | Default | Provider |
 | --- | --- | --- |
+| Audio separation | BandIt v2 | Local |
 | Transcription and voice matching | Gemini 3.8 Flash | Gemini |
 | Translation | Gemini 4 Neon | OpenRouter |
 | Speech generation | Gemini 3.8 Flash TTS | Gemini |
 
-Choose Gemini or OpenRouter and a model independently for each task in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. Speaker labels are scoped to each audio chunk, so long recordings may need a manual voice adjustment to keep a recurring speaker consistent.
+Choose Gemini or OpenRouter and a model independently for transcription, translation, and speech generation in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. Speaker labels are scoped to each audio chunk, so long recordings may need a manual voice adjustment to keep a recurring speaker consistent.
 
 When a provider returns HTTP 429, Dubbing Machine shows the retry countdown and retries the current request up to three times. If the quota is exhausted or the provider requests a longer wait, you can resume later or switch providers in the project's **Models** panel. For voice generation, resuming keeps previously saved clips and sends only the remaining lines to the new provider.
 
 ### Costs and local storage
 
-The editor shows total API cost in USD and a breakdown for transcription, translation, and dubbing. OpenRouter supplies its reported charges. Gemini amounts are estimates based on token usage and model rates. When pricing is missing, the app shows the known subtotal and counts unpriced requests. An interrupted request may still be billed by the provider. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [OpenRouter usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting)
+The editor shows total API cost in USD and a per-stage breakdown. OpenRouter supplies its reported charges. Gemini estimates use token usage and model rates. Seed Audio estimates use the output duration returned by BytePlus at $0.05 per minute of each returned track, roughly $0.10 per source minute for two full-length tracks. When pricing is missing, the app shows the known subtotal and counts unpriced requests. An interrupted request may still be billed by the provider. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [OpenRouter usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting) · [BytePlus pricing](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing?lang=en)
 
-Projects are portable folders in **Documents/Dubbing Machine** by default. They contain the source video, JSON metadata, generated audio, SRT files, and exports. The app uses no database or account system. Cloud AI requests send the input needed for each stage to Gemini or OpenRouter. Editing, timeline alignment, and rendering run locally. Interrupted jobs resume from saved checkpoints. Keep the entire project folder, including `.work`, when moving it.
+Projects are portable folders in **Documents/Dubbing Machine** by default. They contain the source video, JSON metadata, generated audio, SRT files, and exports. The app uses no database or account system. Cloud AI requests send the input needed for each stage directly to the selected provider. Editing, timeline alignment, and rendering run locally. Interrupted jobs resume from saved checkpoints. Keep the entire project folder, including `.work`, when moving it.
 
 ## Build from source
 
@@ -112,7 +115,7 @@ cargo run --locked -- cost "Dubbing Machine/projects/Episode-01"
 cargo test --locked
 ```
 
-Use `run --stage separate`, `run --stage transcribe`, `run --stage translate`, or `run --stage dub` to run one stage. Use `--offline render` to rebuild an export from saved audio after BandIt setup, with cached stems, or with a supplied background track. The tests use FFmpeg and FFprobe on PATH and fixture AI responses and stems. The standalone CLI updater uses a separate Minisign-signed manifest configured through `DUBBING_MACHINE_UPDATE_FEED` and `DUBBING_MACHINE_UPDATE_PUBLIC_KEY`.
+Use `run --stage separate`, `run --stage transcribe`, `run --stage translate`, or `run --stage dub` to run one stage. To use Seed Audio in the CLI, run `set-key byteplus` and set `"separation_model": "seed_audio"` in the library's `settings.json`. Use `--offline render` to rebuild an export from saved audio with cached stems or a supplied background track. The tests use FFmpeg and FFprobe on PATH and fixture AI responses and stems. The standalone CLI updater uses a separate Minisign-signed manifest configured through `DUBBING_MACHINE_UPDATE_FEED` and `DUBBING_MACHINE_UPDATE_PUBLIC_KEY`.
 
 ## License
 

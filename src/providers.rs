@@ -17,6 +17,7 @@ use std::{
 pub enum Provider {
     Gemini,
     OpenRouter,
+    Byteplus,
 }
 
 impl Provider {
@@ -24,6 +25,7 @@ impl Provider {
         match self {
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
+            Self::Byteplus => "byteplus",
         }
     }
 
@@ -31,6 +33,7 @@ impl Provider {
         match self {
             Self::Gemini => "Gemini",
             Self::OpenRouter => "OpenRouter",
+            Self::Byteplus => "BytePlus",
         }
     }
 
@@ -48,7 +51,7 @@ impl Provider {
         self.key().is_ok()
     }
 
-    fn key(self) -> Result<String> {
+    pub(crate) fn key(self) -> Result<String> {
         let result = match self.keyring_entry()?.get_password() {
             Err(keyring::Error::NoEntry) => {
                 keyring::Entry::new("SautiDub Studio", self.name())?.get_password()
@@ -74,6 +77,7 @@ pub struct Settings {
     pub default_voice: String,
     pub workflow: Workflow,
     pub bandit_device: BanditDevice,
+    pub separation_model: SeparationModel,
     pub gemini_rates: BTreeMap<String, GeminiRates>,
 }
 
@@ -92,9 +96,18 @@ impl Default for Settings {
             default_voice: "Kore".into(),
             workflow: Workflow::Automatic,
             bandit_device: BanditDevice::Cpu,
+            separation_model: SeparationModel::Bandit,
             gemini_rates: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparationModel {
+    #[default]
+    Bandit,
+    SeedAudio,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -117,12 +130,14 @@ impl Settings {
         match self.transcription_provider {
             Provider::Gemini => &self.gemini_transcription_model,
             Provider::OpenRouter => &self.openrouter_transcription_model,
+            Provider::Byteplus => "",
         }
     }
     pub fn translation_model(&self) -> &str {
         match self.translation_provider {
             Provider::Gemini => &self.gemini_translation_model,
             Provider::OpenRouter => &self.translation_model,
+            Provider::Byteplus => "",
         }
     }
 
@@ -130,6 +145,7 @@ impl Settings {
         match self.speech_provider {
             Provider::Gemini => &self.speech_model,
             Provider::OpenRouter => &self.openrouter_speech_model,
+            Provider::Byteplus => "",
         }
     }
 }
@@ -479,6 +495,7 @@ impl InferenceEngine for CloudInference<'_> {
                 {"type": "text", "text": prompt},
                 {"type": "input_audio", "input_audio": {"format": "wav", "data": audio}}
             ]}]), Some(json!({"type": "json_schema", "json_schema": {"name": "transcript", "strict": true, "schema": schema}}))).await?,
+            Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
         };
         let transcript =
             serde_json::from_str::<Transcript>(&result.data).context("Invalid transcription JSON");
@@ -520,6 +537,7 @@ impl InferenceEngine for CloudInference<'_> {
                 )
                 .await?
             }
+            Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
         };
         completed(
             (|| {
@@ -537,8 +555,12 @@ impl InferenceEngine for CloudInference<'_> {
             !self.offline,
             "This stage needs cloud inference. Resume online or use saved artifacts."
         );
-        if matches!(self.settings.speech_provider, Provider::OpenRouter) {
-            return self.openrouter_speech(model, text, language, voice).await;
+        match self.settings.speech_provider {
+            Provider::OpenRouter => {
+                return self.openrouter_speech(model, text, language, voice).await;
+            }
+            Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
+            Provider::Gemini => {}
         }
         let provider = Provider::Gemini;
         let request = self

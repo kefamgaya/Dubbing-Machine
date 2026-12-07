@@ -6,7 +6,7 @@ use dubbing_machine::{
     media,
     pipeline::{self, ManualStage, RunMode, Through},
     project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
-    providers::{BanditDevice, CloudInference, Provider, Settings, Workflow},
+    providers::{BanditDevice, CloudInference, Provider, SeparationModel, Settings, Workflow},
     separation, storage,
     tools::ToolManager,
     updates,
@@ -122,6 +122,7 @@ struct ProjectPreferences {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 struct ModelConfig {
+    separation_model: Option<SeparationModel>,
     transcription_provider: Provider,
     gemini_transcription_model: String,
     openrouter_transcription_model: String,
@@ -135,13 +136,17 @@ struct ModelConfig {
 
 impl Default for ModelConfig {
     fn default() -> Self {
-        Self::from_settings(&Settings::default())
+        Self {
+            separation_model: None,
+            ..Self::from_settings(&Settings::default())
+        }
     }
 }
 
 impl ModelConfig {
     fn from_settings(settings: &Settings) -> Self {
         Self {
+            separation_model: Some(settings.separation_model),
             transcription_provider: settings.transcription_provider,
             gemini_transcription_model: settings.gemini_transcription_model.clone(),
             openrouter_transcription_model: settings.openrouter_transcription_model.clone(),
@@ -196,7 +201,11 @@ impl ModelConfig {
                     router(router_model),
                     "Enter OpenRouter model IDs in provider/model format"
                 ),
+                Provider::Byteplus => anyhow::bail!("Choose BytePlus under audio separation"),
             }
+        }
+        if let Some(model) = self.separation_model {
+            settings.separation_model = model;
         }
         settings.transcription_provider = self.transcription_provider;
         settings.gemini_transcription_model = self.gemini_transcription_model;
@@ -323,9 +332,12 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
     let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
     let settings = library.settings()?;
     let model_override = prefs.models.is_some();
-    let models = prefs
+    let mut models = prefs
         .models
         .unwrap_or_else(|| ModelConfig::from_settings(&settings));
+    let separation_model = *models
+        .separation_model
+        .get_or_insert(settings.separation_model);
     let casting = voice::assign(
         transcript.as_deref().unwrap_or_default(),
         &speakers,
@@ -338,10 +350,7 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
         || path.join("audio/no-source-audio").is_file()
     {
         SoundtrackSource::Original
-    } else if ["dialogue.wav", "music.wav", "effects.wav"]
-        .iter()
-        .all(|name| path.join("audio/bandit-v2").join(name).is_file())
-    {
+    } else if pipeline::has_separated_soundtrack(path, separation_model) {
         SoundtrackSource::Separated
     } else {
         SoundtrackSource::Automatic
@@ -520,9 +529,14 @@ async fn process_path(
     ready_tools: Option<&dubbing_machine::tools::MediaTools>,
 ) -> Result<()> {
     let manager = ToolManager::new(&library.data);
+    let mut settings = library.settings()?;
+    let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
+    if let Some(models) = prefs.models {
+        models.apply(&mut settings)?;
+    }
     if matches!(action, Action::Render) {
         let tools = manager.resolve(false).await?;
-        pipeline::render_with_device(path, &tools, library.settings()?.bandit_device).await?;
+        pipeline::render_with_settings(path, &tools, &settings).await?;
     } else {
         let run_mode = match action {
             Action::Automatic => RunMode::Through(Through::Export),
@@ -540,11 +554,6 @@ async fn process_path(
             }
             (_, tools) => tools,
         };
-        let mut settings = library.settings()?;
-        let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
-        if let Some(models) = prefs.models {
-            models.apply(&mut settings)?;
-        }
         let provider = CloudInference::new(&settings, false)?.with_retry_progress(path);
         pipeline::run_with_refresh(path, &settings, &provider, run_mode, tools, refresh).await?;
     }
@@ -791,9 +800,9 @@ async fn install_bandit(
 }
 
 #[tauri::command]
-async fn key_status() -> Ipc<[bool; 2]> {
+async fn key_status() -> Ipc<[bool; 3]> {
     tauri::async_runtime::spawn_blocking(|| {
-        [Provider::Gemini.has_key(), Provider::OpenRouter.has_key()]
+        [Provider::Gemini, Provider::OpenRouter, Provider::Byteplus].map(Provider::has_key)
     })
     .await
     .map_err(|error| error.to_string())

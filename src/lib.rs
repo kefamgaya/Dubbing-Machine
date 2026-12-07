@@ -4,6 +4,7 @@ pub mod pipeline;
 pub mod project;
 pub mod providers;
 mod rate_limit;
+mod seed_audio;
 pub mod separation;
 pub mod storage;
 pub mod tools;

@@ -3,9 +3,10 @@ use crate::{
     media::{self, Clip},
     project::{self, Progress, Project, Segment, Speakers, Stage, TranslatedSegment, Translation},
     providers::{
-        BanditDevice, Inference, InferenceEngine, Provider, ResponseError, Settings, Speech, Usage,
-        Utterance,
+        BanditDevice, Inference, InferenceEngine, Provider, ResponseError, SeparationModel,
+        Settings, Speech, Usage, Utterance,
     },
+    seed_audio::{self, Receipt, SeedAudio},
     separation::{Separator, Stems},
     storage,
     tools::MediaTools,
@@ -86,12 +87,48 @@ pub async fn render_with_device(
     media_tools: &MediaTools,
     device: BanditDevice,
 ) -> Result<()> {
+    render_with_settings(
+        path,
+        media_tools,
+        &Settings {
+            bandit_device: device,
+            ..Settings::default()
+        },
+    )
+    .await
+}
+
+pub async fn render_with_settings(
+    path: &Path,
+    media_tools: &MediaTools,
+    settings: &Settings,
+) -> Result<()> {
     let path = path.canonicalize()?;
     let _lock = project::lock(&path)?;
     let project = project::open(&path)?;
     let mut job = Job::open(&path, Some(media_tools))?;
-    let result = job.render_saved(&project, device).await;
+    let result = job.render_saved(&project, settings).await;
     job.finish(result)
+}
+
+pub fn has_separated_soundtrack(path: &Path, model: SeparationModel) -> bool {
+    let folder = soundtrack_cache(path, model);
+    match model {
+        SeparationModel::Bandit => {
+            let stems = Stems::new(&folder);
+            [stems.speech, stems.music, stems.effects]
+                .iter()
+                .all(|path| path.is_file())
+        }
+        SeparationModel::SeedAudio => folder.join(seed_audio::BACKGROUND).is_file(),
+    }
+}
+
+fn soundtrack_cache(path: &Path, model: SeparationModel) -> PathBuf {
+    path.join("audio").join(match model {
+        SeparationModel::Bandit => "bandit-v2",
+        SeparationModel::SeedAudio => seed_audio::FOLDER,
+    })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -142,8 +179,7 @@ impl<'a> Job<'a> {
             RunMode::Through(Through::Export) | RunMode::Only(ManualStage::Separate)
         ) {
             let previous = std::mem::take(&mut self.progress);
-            self.prepare_soundtrack(project, settings.bandit_device)
-                .await?;
+            self.prepare_soundtrack(project, settings).await?;
             if matches!(mode, RunMode::Only(ManualStage::Separate)) {
                 if matches!(
                     previous.stage,
@@ -214,8 +250,7 @@ impl<'a> Job<'a> {
 
         self.synthesize(project, &transcript, &translated, settings, inference)
             .await?;
-        self.render_timeline(project, &transcript, settings.bandit_device)
-            .await
+        self.render_timeline(project, &transcript, settings).await
     }
 
     fn saved_transcript(&self, project: &Project) -> Result<Vec<Segment>> {
@@ -228,7 +263,7 @@ impl<'a> Job<'a> {
         self.tools.context("This stage requires FFmpeg and FFprobe")
     }
 
-    async fn prepare_soundtrack(&mut self, project: &Project, device: BanditDevice) -> Result<()> {
+    async fn prepare_soundtrack(&mut self, project: &Project, settings: &Settings) -> Result<()> {
         self.checkpoint(Stage::PreparingSoundtrack, 0, 0)?;
         if self.path.join("audio/background.wav").try_exists()?
             || self.path.join("audio/no-source-audio").try_exists()?
@@ -238,9 +273,13 @@ impl<'a> Job<'a> {
         {
             return Ok(());
         }
-        let stems = self.path.join("audio/bandit-v2");
-        if stems.try_exists()? {
-            return Stems::new(&stems).validate(project.duration_ms);
+        let folder = soundtrack_cache(self.path, settings.separation_model);
+        if has_separated_soundtrack(self.path, settings.separation_model) {
+            return Self::validate_soundtrack(
+                &folder,
+                settings.separation_model,
+                project.duration_ms,
+            );
         }
         let tools = self.media_tools()?;
         let original = self.path.join(&project.original);
@@ -250,7 +289,7 @@ impl<'a> Job<'a> {
         let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
         let normalized = scratch.path().join("soundtrack.wav");
         media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
-        self.separate_layers(&normalized, &stems, project.duration_ms, device, true)
+        self.separate_layers(&normalized, &folder, project.duration_ms, settings, true)
             .await
     }
 
@@ -366,6 +405,9 @@ impl<'a> Job<'a> {
                     match settings.translation_provider {
                         Provider::Gemini => "translation-gemini",
                         Provider::OpenRouter => "translation-request",
+                        Provider::Byteplus => {
+                            anyhow::bail!("BytePlus is available for soundtrack separation")
+                        }
                     },
                     segment.id,
                     &source,
@@ -451,6 +493,9 @@ impl<'a> Job<'a> {
                 Provider::OpenRouter => {
                     fingerprint(&("speech-openrouter-v1", &input, settings.speech_model()))?
                 }
+                Provider::Byteplus => {
+                    anyhow::bail!("BytePlus is available for soundtrack separation")
+                }
             };
             let mut key = selected_key;
             if let Some(saved) = resume.clips.get(&segment.id)
@@ -496,7 +541,7 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
-    async fn render_saved(&mut self, project: &Project, device: BanditDevice) -> Result<()> {
+    async fn render_saved(&mut self, project: &Project, settings: &Settings) -> Result<()> {
         self.checkpoint(Stage::Rendering, 0, 1)?;
         let transcript = self.saved_transcript(project)?;
         let translation: Translation =
@@ -507,19 +552,19 @@ impl<'a> Job<'a> {
             |segment| &segment.text,
         )?;
         self.translation_subtitles(project, &transcript, &translation)?;
-        self.render_timeline(project, &transcript, device).await
+        self.render_timeline(project, &transcript, settings).await
     }
 
     async fn render_timeline(
         &mut self,
         project: &Project,
         transcript: &[Segment],
-        device: BanditDevice,
+        settings: &Settings,
     ) -> Result<()> {
         let tools = self.media_tools()?;
         let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
         let soundtrack = self
-            .soundtrack(project, transcript.is_empty(), scratch.path(), device)
+            .soundtrack(project, transcript.is_empty(), scratch.path(), settings)
             .await?;
         self.checkpoint(Stage::Rendering, 0, transcript.len() + 1)?;
         let mut clips = Vec::new();
@@ -563,7 +608,7 @@ impl<'a> Job<'a> {
         project: &Project,
         no_dialogue: bool,
         scratch: &Path,
-        device: BanditDevice,
+        settings: &Settings,
     ) -> Result<Option<media::Soundtrack>> {
         let tools = self.media_tools()?;
         let override_track = self.path.join("audio/background.wav");
@@ -582,19 +627,40 @@ impl<'a> Job<'a> {
             return Ok(Some(media::Soundtrack::Bed(normalized)));
         }
 
-        let folder = self.path.join("audio/bandit-v2");
-        let stems = Stems::new(&folder);
-        if folder.try_exists()? {
-            stems.validate(project.duration_ms).context("Cached BandIt stems are incomplete. Move audio/bandit-v2 out of the project and render again")?;
+        let folder = soundtrack_cache(self.path, settings.separation_model);
+        if has_separated_soundtrack(self.path, settings.separation_model) {
+            Self::validate_soundtrack(&folder, settings.separation_model, project.duration_ms)?;
         } else {
-            self.separate_layers(&normalized, &folder, project.duration_ms, device, false)
+            self.separate_layers(&normalized, &folder, project.duration_ms, settings, false)
                 .await?;
         }
+        let (background, effects) = match settings.separation_model {
+            SeparationModel::Bandit => {
+                let stems = Stems::new(&folder);
+                (stems.music, Some(stems.effects))
+            }
+            SeparationModel::SeedAudio => (folder.join(seed_audio::BACKGROUND), None),
+        };
         Ok(Some(media::Soundtrack::Separated {
             original: normalized,
-            music: stems.music,
-            effects: stems.effects,
+            background,
+            effects,
         }))
+    }
+
+    fn validate_soundtrack(folder: &Path, model: SeparationModel, duration_ms: u64) -> Result<()> {
+        match model {
+            SeparationModel::Bandit => Stems::new(folder).validate(duration_ms),
+            SeparationModel::SeedAudio => {
+                seed_audio::validate(&folder.join(seed_audio::BACKGROUND), duration_ms)
+            }
+        }
+        .with_context(|| {
+            format!(
+                "Move the invalid soundtrack cache at {} out of the project and retry",
+                folder.display()
+            )
+        })
     }
 
     async fn separate_layers(
@@ -602,7 +668,7 @@ impl<'a> Job<'a> {
         normalized: &Path,
         folder: &Path,
         duration_ms: u64,
-        device: BanditDevice,
+        settings: &Settings,
         first_step: bool,
     ) -> Result<()> {
         let tools = self.media_tools()?;
@@ -612,7 +678,17 @@ impl<'a> Job<'a> {
             (Stage::PreparingSeparator, Stage::SeparatingAudio)
         };
         self.checkpoint(preparing, 0, 0)?;
-        let separator = Separator::prepare(tools.offline, device).await?;
+        if matches!(settings.separation_model, SeparationModel::SeedAudio) {
+            return self
+                .separate_seed_audio(normalized, folder, duration_ms, separating)
+                .await;
+        }
+        ensure!(
+            !folder.try_exists()?,
+            "Move the incomplete BandIt cache at {} out of the project and retry",
+            folder.display()
+        );
+        let separator = Separator::prepare(tools.offline, settings.bandit_device).await?;
         self.checkpoint(separating, 0, 0)?;
         let staging = self.path.join(".work/bandit-v2");
         fs::create_dir_all(&staging)?;
@@ -624,6 +700,67 @@ impl<'a> Job<'a> {
             .await?;
         new_stems.validate(duration_ms)?;
         fs::rename(staging, folder)?;
+        Ok(())
+    }
+
+    async fn separate_seed_audio(
+        &mut self,
+        normalized: &Path,
+        folder: &Path,
+        duration_ms: u64,
+        stage: Stage,
+    ) -> Result<()> {
+        let tools = self.media_tools()?;
+        let client = SeedAudio::new(tools.offline)?;
+        let work = self.path.join(".work").join(seed_audio::FOLDER);
+        fs::create_dir_all(&work)?;
+        let plan = seed_audio::chunks(duration_ms)?;
+        let total = plan.len();
+        let mut pieces = Vec::with_capacity(total);
+        self.checkpoint(stage, 0, total)?;
+        for (index, chunk) in plan.into_iter().enumerate() {
+            let key = format!("seed-audio-1-5-{}-{}", chunk.start_ms, chunk.length_ms);
+            let piece = work.join(format!("{key}.wav"));
+            if !piece.try_exists()? {
+                let receipt_path = work.join(format!("{key}.json"));
+                let cached: Option<Receipt> = storage::load_or_default(&receipt_path)?;
+                if let Some(receipt) = &cached {
+                    self.record(key.clone(), receipt.usage.clone(), CostStage::Separation)?;
+                }
+                let scratch = tempfile::tempdir_in(&work)?;
+                let receipt = if let Some(receipt) = cached.filter(Receipt::downloadable) {
+                    receipt
+                } else {
+                    let input = scratch.path().join("input.wav");
+                    media::soundtrack_chunk(
+                        tools,
+                        normalized,
+                        &input,
+                        chunk.start_ms,
+                        chunk.input_ms(),
+                    )
+                    .await?;
+                    let receipt = client.separate(&input, self.path).await?;
+                    storage::save(&receipt_path, &receipt)?;
+                    self.record(key.clone(), receipt.usage.clone(), CostStage::Separation)?;
+                    receipt
+                };
+                let output = scratch.path().join("download.wav");
+                client.download(&receipt, &output).await?;
+                chunk.validate_download(&output)?;
+                let ready = scratch.path().join("ready.wav");
+                media::normalize_background(tools, &output, &ready, chunk.length_ms).await?;
+                fs::rename(ready, &piece)?;
+            }
+            pieces.push((chunk, piece));
+            self.checkpoint(stage, index + 1, total)?;
+        }
+        fs::create_dir_all(folder)?;
+        let destination = folder.join(seed_audio::BACKGROUND);
+        tokio::task::spawn_blocking(move || seed_audio::stitch(&pieces, &destination)).await??;
+        Self::validate_soundtrack(folder, SeparationModel::SeedAudio, duration_ms)?;
+        // The final WAV replaces the per-chunk cache once published.
+        let _ = fs::remove_dir_all(work);
         Ok(())
     }
 

@@ -12,7 +12,7 @@ import { ModelFields, recommendedModels } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
 import { BatchDubbing, useBatchDubbing } from './BatchDubbing';
 import { SystemUsage } from './SystemUsage';
-import { api, asset, duration, title, usd, type Action, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
+import { api, asset, duration, providerName, title, usd, type Action, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
@@ -222,23 +222,23 @@ function ImportDialog({ request, folders, close, submit }: { request: ImportRequ
 }
 
 function KeysDialog({ close }: { close: () => void }) {
-  const [keys, setKeys] = useState<[boolean, boolean]>([false, false]);
+  const [keys, setKeys] = useState([false, false, false]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<Provider>();
-  const [draft, setDraft] = useState<Record<Provider, string>>({ gemini: '', open_router: '' });
+  const [draft, setDraft] = useState<Record<Provider, string>>({ gemini: '', open_router: '', byteplus: '' });
   useEffect(() => { void api.keys().then(setKeys).catch(failure => setError(String(failure))); }, []);
   async function store(provider: Provider, index: number) {
     setBusy(provider); setError('');
     try {
       await api.key(provider, draft[provider]);
       setDraft(previous => ({ ...previous, [provider]: '' }));
-      setKeys(previous => index === 0 ? [true, previous[1]] : [previous[0], true]);
+      setKeys(previous => previous.map((saved, keyIndex) => saved || index === keyIndex));
     } catch (failure) { setError(String(failure)); } finally { setBusy(undefined); }
   }
   return <Modal title="API Keys" close={close}>
     <div className="form"><p>Keys are stored in your operating system’s credential store.</p>
-      {(['gemini', 'open_router'] as const).map((provider, index) => <form key={provider} className="key-row" onSubmit={e => { e.preventDefault(); void store(provider, index); }}>
-        <label>{index === 0 ? 'Gemini' : 'OpenRouter'} {keys[index] && <span className="complete-badge">Saved</span>}
+      {(['gemini', 'open_router', 'byteplus'] as const).map((provider, index) => <form key={provider} className="key-row" onSubmit={e => { e.preventDefault(); void store(provider, index); }}>
+        <label>{providerName[provider]} {keys[index] && <span className="complete-badge">Saved</span>}
           <input type="password" autoComplete="off" placeholder="Enter API key" required value={draft[provider]} onChange={e => setDraft({ ...draft, [provider]: e.target.value })}/>
         </label>
         <button className="button secondary" disabled={busy !== undefined}>{busy === provider ? 'Saving…' : 'Save key'}</button>
@@ -255,7 +255,7 @@ function CostPanel({ item }: { item: Summary }) {
     <div className="card-title"><h2>API Cost</h2><span>USD</span></div>
     <strong className="cost-total">{cost.unknown_requests > 0 ? 'From ' : ''}{usd(cost.recorded_subtotal_usd)}</strong>
     <p>{requests ? 'Recorded cost for this video' : 'No API calls yet'}</p>
-    <dl>{[['transcription', 'Transcription'], ['translation', 'Translation'], ['dubbing', 'Dubbing'], ['unclassified', 'Earlier requests']].map(([key, label]) => {
+    <dl>{[['separation', 'Audio separation'], ['transcription', 'Transcription'], ['translation', 'Translation'], ['dubbing', 'Dubbing'], ['unclassified', 'Earlier requests']].map(([key, label]) => {
       const stage = cost.stages[key];
       if (!stage) return null;
       return <div key={key}><dt>{label}</dt><dd>{stage.unknown_requests ? 'From ' : ''}{usd(stage.reported_usd + stage.estimated_usd)}</dd></div>;
@@ -351,10 +351,11 @@ const soundtrackCopy: Record<Detail['soundtrack'], string> = {
   original: 'The original audio is kept when there’s no dialogue.',
 };
 
-function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo, openSoundtrackSettings }: {
+function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo, openSoundtrackSettings, openKeys }: {
   detail: Detail; busy?: Action; back: () => void; run: (action: Action, refresh: boolean) => void; setMode: (mode: Mode) => void;
   update: (action: Promise<Detail>) => void; reveal: () => void; exportVideo: () => void;
   openSoundtrackSettings: () => void;
+  openKeys: () => void;
 }) {
   const [tab, setTab] = useState<'Transcript' | 'Translation' | 'Voices'>('Transcript');
   const [editing, setEditing] = useState<number>();
@@ -367,6 +368,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const firstSoundtrackStage = progress.stage === 'preparing_soundtrack' || progress.stage === 'separating_soundtrack';
   const soundtrackStage = firstSoundtrackStage || progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
   const audioReady = detail.soundtrack !== 'automatic';
+  const usesSeedAudio = detail.models.separation_model === 'seed_audio';
   const soundtrackError = !busy && soundtrackStage && progress.last_error;
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
   const wait = busy ? progress.rate_limit : null;
@@ -422,17 +424,21 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
             <Layers size={17} aria-hidden="true"/>
             <div>
               <strong>Keep music and effects</strong>
-              <p>{soundtrackCopy[detail.soundtrack]}</p>
-              {detail.soundtrack === 'automatic' && <button className="text-button" onClick={openSoundtrackSettings}>BandIt setup <ArrowRight size={13}/></button>}
+              <p>{usesSeedAudio && (detail.soundtrack === 'automatic' || detail.soundtrack === 'separated')
+                ? detail.soundtrack === 'automatic' ? 'Seed Audio 1.5 · Separates source audio through BytePlus' : 'Seed Audio 1.5 · Music and effects ready'
+                : soundtrackCopy[detail.soundtrack]}</p>
+              {detail.soundtrack === 'automatic' && <button className="text-button" onClick={usesSeedAudio ? openKeys : openSoundtrackSettings}>
+                {usesSeedAudio ? 'Manage BytePlus key' : 'BandIt setup'} <ArrowRight size={13}/>
+              </button>}
             </div>
           </div>
           <div className="workflow-status" role="status">
             {busy && <LoaderCircle className="spin" size={17}/>}<span>{wait
-              ? `${wait.provider === 'gemini' ? 'Gemini' : 'OpenRouter'} rate limit · Retry ${wait.attempt}/${wait.max_retries}${retrySeconds ? ` in ${retrySeconds}s` : ' now'}`
+              ? `${providerName[wait.provider]} rate limit · Retry ${wait.attempt}/${wait.max_retries}${retrySeconds ? ` in ${retrySeconds}s` : ' now'}`
               : `${title[progress.stage]}${busy && progress.total > 0 ? ` · ${percent}%` : ''}`}</span>
           </div>
           {busy && progress.total > 0 && <progress className="workflow-progress" aria-label={title[progress.stage]} value={progress.completed} max={progress.total}/>}
-          {busy && soundtrackStage && <p className="workflow-hint">{progress.stage === 'preparing_separator' || progress.stage === 'preparing_soundtrack'
+          {busy && soundtrackStage && <p className="workflow-hint">{usesSeedAudio ? 'BytePlus is separating the source audio into dialogue and background.' : progress.stage === 'preparing_separator' || progress.stage === 'preparing_soundtrack'
             ? 'The first run may download the local model and runtime.'
             : 'BandIt is separating the original track on this device.'}</p>}
           {soundtrackError ? <div className="soundtrack-error">
@@ -448,7 +454,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
               <button className="button secondary" disabled={!!busy || !audioReady || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
               <button className="button primary" disabled={!!busy || !audioReady || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
             </div>}
-          {detail.can_render_saved && !soundtrackError && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
+          {detail.can_render_saved && audioReady && !soundtrackError && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
         </section>
         <CostPanel item={summary}/>
       </aside>
@@ -757,7 +763,7 @@ export function App() {
         {active ? detail?.summary.id === active ?
           <Workspace key={active} detail={detail} busy={projectJobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
             setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
-            openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
+            openKeys={() => setKeys(true)} openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
             <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
           : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject}
             all={() => { setShowDeleted(false); setFolder(null); navigate('Projects'); }} more={setProjectActions} dragging={dragging} jobs={projectJobs}/>
