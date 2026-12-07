@@ -115,6 +115,7 @@ impl Default for ImportDefaults {
 struct ProjectPreferences {
     workflow: Option<Workflow>,
     models: Option<ModelConfig>,
+    separation_model: Option<SeparationModel>,
     folder: Option<String>,
     batch_item: Option<String>,
 }
@@ -331,13 +332,15 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
     let speakers: Speakers = storage::load_or_default(&path.join("speakers.json"))?;
     let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
     let settings = library.settings()?;
-    let model_override = prefs.models.is_some();
+    let model_override = prefs.models.is_some() || prefs.separation_model.is_some();
     let mut models = prefs
         .models
         .unwrap_or_else(|| ModelConfig::from_settings(&settings));
-    let separation_model = *models
+    let separation_model = prefs
         .separation_model
-        .get_or_insert(settings.separation_model);
+        .or(models.separation_model)
+        .unwrap_or(settings.separation_model);
+    models.separation_model = Some(separation_model);
     let casting = voice::assign(
         transcript.as_deref().unwrap_or_default(),
         &speakers,
@@ -465,6 +468,7 @@ async fn import_project(
                 &ProjectPreferences {
                     workflow: Some(request.workflow),
                     models: None,
+                    separation_model: None,
                     folder: request.folder,
                     batch_item,
                 },
@@ -534,6 +538,9 @@ async fn process_path(
     if let Some(models) = prefs.models {
         models.apply(&mut settings)?;
     }
+    if let Some(model) = prefs.separation_model {
+        settings.separation_model = model;
+    }
     if matches!(action, Action::Render) {
         let tools = manager.resolve(false).await?;
         pipeline::render_with_settings(path, &tools, &settings).await?;
@@ -594,6 +601,25 @@ fn set_project_models(
         let saved = path.join("desktop.json");
         let mut prefs: ProjectPreferences = storage::load_or_default(&saved)?;
         prefs.models = models;
+        prefs.separation_model = None;
+        storage::save(&saved, &prefs)?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[tauri::command]
+fn set_project_separator(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    model: SeparationModel,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        let _lock = project::lock(&path)?;
+        let saved = path.join("desktop.json");
+        let mut prefs: ProjectPreferences = storage::load_or_default(&saved)?;
+        prefs.separation_model = Some(model);
         storage::save(&saved, &prefs)?;
         detail(&app, &library, &path)
     })())
@@ -714,6 +740,29 @@ struct Preferences {
     default_voice: String,
     source: String,
     target: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Appearance {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[tauri::command]
+fn get_appearance(library: State<'_, Library>) -> Ipc<Appearance> {
+    ipc(storage::load_or_default(
+        &library.root.join("appearance.json"),
+    ))
+}
+
+#[tauri::command]
+fn set_appearance(library: State<'_, Library>, appearance: Appearance) -> Ipc<()> {
+    ipc((|| {
+        let _lock = project::lock(&library.root)?;
+        storage::save(&library.root.join("appearance.json"), &appearance)
+    })())
 }
 
 #[tauri::command]
@@ -1007,10 +1056,13 @@ fn main() {
             process_project,
             set_workflow,
             set_project_models,
+            set_project_separator,
             save_line,
             set_speaker,
             get_preferences,
             save_preferences,
+            get_appearance,
+            set_appearance,
             bandit_status,
             set_bandit_device,
             install_bandit,

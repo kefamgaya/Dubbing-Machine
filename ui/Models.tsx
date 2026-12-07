@@ -75,6 +75,15 @@ function Picker({ model, value, change }: { model: ModelKey; value: string; chan
   </div>;
 }
 
+export function SeparatorPicker({ value, change, disabled }: { value: SeparationModel; change: (model: SeparationModel) => void; disabled?: boolean }) {
+  return <label>Audio separator
+    <select value={value} disabled={disabled} onChange={e => change(e.target.value as SeparationModel)}>
+      <option value="bandit">BandIt v2 · Offline</option>
+      <option value="seed_audio">Seed Audio 1.5 · ByteDance</option>
+    </select>
+  </label>;
+}
+
 export function ModelFields({ value, change }: { value: ModelConfig; change: (models: ModelConfig) => void }) {
   const reset = () => change({ ...recommendedModels });
   return <section className="model-fields" aria-label="AI providers and models">
@@ -84,11 +93,7 @@ export function ModelFields({ value, change }: { value: ModelConfig; change: (mo
       <div className="model-copy"><h3>Audio separation</h3><p>{value.separation_model === 'seed_audio'
         ? 'Uploads source audio to BytePlus. Requires a ModelArk key and costs $0.05 per minute of each returned track.'
         : 'Keep music and effects with the downloadable local model.'}</p></div>
-      <label>Separator<select value={value.separation_model} onChange={e =>
-        change({ ...value, separation_model: e.target.value as SeparationModel })}>
-        <option value="bandit">BandIt v2 · Local</option>
-        <option value="seed_audio">Seed Audio 1.5 · BytePlus</option>
-      </select></label>
+      <SeparatorPicker value={value.separation_model} change={model => change({ ...value, separation_model: model })}/>
     </div>
     {stages.map(({ name, icon: Icon, description, provider, ...models }) => {
       const field = models[value[provider]];

@@ -1,6 +1,7 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 export type Mode = 'automatic' | 'manual';
+export type Appearance = 'light' | 'dark';
 export type InferenceProvider = 'gemini' | 'open_router';
 export type Provider = InferenceProvider | 'byteplus';
 export const providerName: Record<Provider, string> = { gemini: 'Gemini', open_router: 'OpenRouter', byteplus: 'BytePlus ModelArk' };
@@ -89,9 +90,12 @@ export const api = {
   run: (id: string, action: Action, refresh: boolean) => invoke<Detail>('process_project', { id, action, refresh }),
   workflow: (id: string, workflow: Mode) => invoke<Detail>('set_workflow', { id, workflow }),
   models: (id: string, models: ModelConfig | null) => invoke<Detail>('set_project_models', { id, models }),
+  separator: (id: string, model: SeparationModel) => invoke<Detail>('set_project_separator', { id, model }),
   line: (id: string, segmentId: number, translated: boolean, text: string) => invoke<Detail>('save_line', { id, segmentId, translated, text }),
   voice: (id: string, speaker: string, voice: string | null) => invoke<Detail>('set_speaker', { id, speaker, voice }),
   preferences: () => invoke<Preferences>('get_preferences'),
+  appearance: () => invoke<Appearance>('get_appearance'),
+  setAppearance: (appearance: Appearance) => invoke<void>('set_appearance', { appearance }),
   savePreferences: (preferences: Preferences) => invoke<void>('save_preferences', { preferences }),
   banditStatus: () => invoke<BanditStatus>('bandit_status'),
   banditDevice: (device: BanditDevice) => invoke<BanditStatus>('set_bandit_device', { device }),

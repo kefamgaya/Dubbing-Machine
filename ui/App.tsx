@@ -6,13 +6,13 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import {
   ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Captions, Check, ChevronDown, Clapperboard,
   Copy, Crown, ExternalLink, Folder, FolderOpen, FolderPlus, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
-  MoreHorizontal, Play, Plus, Search, Settings2, Square, Trash2, Upload, Video, X, Zap,
+  Moon, MoreHorizontal, Play, Plus, Search, Settings2, Square, Sun, Trash2, Upload, Video, X, Zap,
 } from 'lucide-react';
-import { ModelFields, recommendedModels } from './Models';
+import { ModelFields, recommendedModels, SeparatorPicker } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
 import { BatchDubbing, useBatchDubbing } from './BatchDubbing';
 import { SystemUsage } from './SystemUsage';
-import { api, asset, duration, providerName, title, usd, type Action, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type Summary, type UpdateStatus } from './api';
+import { api, asset, duration, providerName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
@@ -28,10 +28,19 @@ const guide = [
 const wave = [3, 4, 14, 20, 30, 23, 12, 24, 36, 45, 57, 39, 28, 17, 10, 4, 3];
 const voices = ['Kore', 'Puck', 'Zephyr', 'Aoede', 'Charon', 'Fenrir', 'Leda', 'Orus', 'Sulafat', 'Vindemiatrix'];
 
-function WindowBar() {
+function WindowBar({ appearance, savingAppearance, changeAppearance }: {
+  appearance: Appearance;
+  savingAppearance: boolean;
+  changeAppearance: (value: Appearance) => void;
+}) {
+  const nextAppearance = appearance === 'light' ? 'dark' : 'light';
+  const switchLabel = `Switch to ${nextAppearance} mode`;
   return <header className="window-bar" data-tauri-drag-region>
     <div className="brand" data-tauri-drag-region><img className="brand-icon" src={logo} alt=""/>Dubbing Machine</div>
     <div className="window-actions">
+      <button aria-label={switchLabel} title={switchLabel} disabled={savingAppearance} onClick={() => changeAppearance(nextAppearance)}>
+        {nextAppearance === 'dark' ? <Moon size={19}/> : <Sun size={19}/>}
+      </button>
       <button aria-label="Minimize window" onClick={() => isTauri() && void getCurrentWindow().minimize()}><Minus size={20}/></button>
       <button aria-label="Maximize or restore window" onClick={() => isTauri() && void getCurrentWindow().toggleMaximize()}><Square size={17}/></button>
       <button className="close-window" aria-label="Close window" onClick={() => isTauri() && void getCurrentWindow().close()}><X size={23}/></button>
@@ -353,7 +362,7 @@ const soundtrackCopy: Record<Detail['soundtrack'], string> = {
 
 function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo, openSoundtrackSettings, openKeys }: {
   detail: Detail; busy?: Action; back: () => void; run: (action: Action, refresh: boolean) => void; setMode: (mode: Mode) => void;
-  update: (action: Promise<Detail>) => void; reveal: () => void; exportVideo: () => void;
+  update: (action: Promise<Detail>) => Promise<void>; reveal: () => void; exportVideo: () => void;
   openSoundtrackSettings: () => void;
   openKeys: () => void;
 }) {
@@ -363,17 +372,23 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const [seek, setSeek] = useState<number | null>(null);
   const [models, setModels] = useState(false);
   const [refresh, setRefresh] = useState(false);
+  const [savingSeparator, setSavingSeparator] = useState(false);
   const { summary, transcript, translations, translation_ready } = detail;
   const { progress } = summary;
   const firstSoundtrackStage = progress.stage === 'preparing_soundtrack' || progress.stage === 'separating_soundtrack';
   const soundtrackStage = firstSoundtrackStage || progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
   const audioReady = detail.soundtrack !== 'automatic';
   const usesSeedAudio = detail.models.separation_model === 'seed_audio';
+  const workflowLocked = !!busy || savingSeparator;
   const soundtrackError = !busy && soundtrackStage && progress.last_error;
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
   const wait = busy ? progress.rate_limit : null;
   const retrySeconds = wait ? Math.max(0, Math.ceil((wait.retry_at_ms - Date.now()) / 1000)) : 0;
   const speakers = Array.from(new Set(transcript?.map(line => line.speaker)));
+  async function chooseSeparator(model: SeparationModel) {
+    setSavingSeparator(true);
+    try { await update(api.separator(summary.id, model)); } finally { setSavingSeparator(false); }
+  }
   return <main className="workspace">
     <button className="text-button back" onClick={back}><ArrowLeft size={17}/> Projects</button>
     <div className="workspace-heading"><div><h1>{summary.name}</h1><p>{summary.source_language === 'auto' ? 'Auto-detect' : summary.source_language} <ArrowRight size={14}/> {summary.target_language} <span>·</span> {duration(summary.duration_ms)}</p></div>
@@ -418,14 +433,14 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
       </div>
       <aside className="workspace-side">
         <section className="workspace-card workflow">
-          <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={!!busy} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
-          <ModeSwitch mode={summary.workflow} change={setMode} disabled={!!busy}/>
+          <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={workflowLocked} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
+          <ModeSwitch mode={summary.workflow} change={setMode} disabled={workflowLocked}/>
           <div className="soundtrack-summary">
             <Layers size={17} aria-hidden="true"/>
             <div>
-              <strong>Keep music and effects</strong>
+              <SeparatorPicker value={detail.models.separation_model} change={model => void chooseSeparator(model)} disabled={workflowLocked}/>
               <p>{usesSeedAudio && (detail.soundtrack === 'automatic' || detail.soundtrack === 'separated')
-                ? detail.soundtrack === 'automatic' ? 'Seed Audio 1.5 · Separates source audio through BytePlus' : 'Seed Audio 1.5 · Music and effects ready'
+                ? detail.soundtrack === 'automatic' ? 'Sends source audio to BytePlus for paid separation.' : 'Music and effects are saved locally.'
                 : soundtrackCopy[detail.soundtrack]}</p>
               {detail.soundtrack === 'automatic' && <button className="text-button" onClick={usesSeedAudio ? openKeys : openSoundtrackSettings}>
                 {usesSeedAudio ? 'Manage BytePlus key' : 'BandIt setup'} <ArrowRight size={13}/>
@@ -446,15 +461,15 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
             <details><summary>See error details</summary><p>{soundtrackError}</p></details>
           </div> : progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
           {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
-          {soundtrackError && detail.can_render_saved ? <button className="button primary run-button" onClick={() => run('render', false)}><Play size={17}/> Retry soundtrack and render</button>
-            : summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={!!busy} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
+          {soundtrackError && detail.can_render_saved ? <button className="button primary run-button" disabled={workflowLocked} onClick={() => run('render', false)}><Play size={17}/> Retry soundtrack and render</button>
+            : summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={workflowLocked} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
             <div className="step-buttons">
-              <button className={`button ${audioReady ? 'secondary' : 'primary'}`} disabled={!!busy || audioReady} onClick={() => run('separate', false)}><Layers size={18}/> Separate audio layers {audioReady && <Check size={17}/>}</button>
-              <button className="button secondary" disabled={!!busy || !audioReady} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
-              <button className="button secondary" disabled={!!busy || !audioReady || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
-              <button className="button primary" disabled={!!busy || !audioReady || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
+              <button className={`button ${audioReady ? 'secondary' : 'primary'}`} disabled={workflowLocked || audioReady} onClick={() => run('separate', false)}><Layers size={18}/> Separate audio layers {audioReady && <Check size={17}/>}</button>
+              <button className="button secondary" disabled={workflowLocked || !audioReady} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
+              <button className="button secondary" disabled={workflowLocked || !audioReady || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
+              <button className="button primary" disabled={workflowLocked || !audioReady || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
             </div>}
-          {detail.can_render_saved && audioReady && !soundtrackError && <button className="text-button offline-action" disabled={!!busy} onClick={() => run('render', false)}>Re-render saved audio</button>}
+          {detail.can_render_saved && audioReady && !soundtrackError && <button className="text-button offline-action" disabled={workflowLocked} onClick={() => run('render', false)}>Re-render saved audio</button>}
         </section>
         <CostPanel item={summary}/>
       </aside>
@@ -472,12 +487,15 @@ type AppUpdateControl = {
   check: () => void; install: () => void;
 };
 
-function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, bandit, backToProject }: {
+function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, bandit, backToProject, appearance, savingAppearance, changeAppearance }: {
   page: 'Voices' | 'Presets' | 'Settings'; preferences: Preferences;
   onSave: (value: Preferences) => Promise<void>; openKeys: () => void; notify: (message: string) => void;
   appUpdate: AppUpdateControl;
   bandit: ReturnType<typeof useBanditSetup>;
   backToProject?: () => void;
+  appearance: Appearance;
+  savingAppearance: boolean;
+  changeAppearance: (value: Appearance) => void;
 }) {
   const [draft, setDraft] = useState(preferences);
   const [busy, setBusy] = useState(false);
@@ -494,7 +512,16 @@ function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, ba
   const defaults = [['English → Swahili', 'English', 'Swahili'], ['Auto-detect → Swahili', 'auto', 'Swahili'], ['Swahili → English', 'Swahili', 'English']];
   return <main className="inner-page">
     <div className="page-heading"><h1>{page}</h1>{backToProject && <button className="text-button" onClick={backToProject}><ArrowLeft size={16}/> Back to project</button>}</div>
-    {page === 'Settings' && <BanditSettings setup={bandit}/>}
+    {page === 'Settings' && <>
+      <section className="workspace-card preferences settings-card appearance-settings" aria-labelledby="appearance-heading">
+        <div className="card-title"><h2 id="appearance-heading">Appearance</h2></div>
+        <div className="mode-switch" role="group" aria-labelledby="appearance-heading">
+          <button aria-pressed={appearance === 'light'} disabled={savingAppearance} onClick={() => changeAppearance('light')}><Sun size={16} aria-hidden="true"/> Light</button>
+          <button aria-pressed={appearance === 'dark'} disabled={savingAppearance} onClick={() => changeAppearance('dark')}><Moon size={16} aria-hidden="true"/> Dark</button>
+        </div>
+      </section>
+      <BanditSettings setup={bandit}/>
+    </>}
     <form className={`workspace-card preferences form ${page === "Settings" ? "settings-card" : ""}`} onSubmit={store}>
       {page === 'Voices' ? <>
         <div className="card-title"><h2>Fallback Gemini voice</h2></div>
@@ -541,7 +568,9 @@ function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, ba
 
 const initialPreferences: Preferences = { source: 'auto', target: 'Swahili', workflow: 'automatic', default_voice: 'Kore', models: recommendedModels };
 
-export function App() {
+export function App({ initialAppearance }: { initialAppearance: Appearance }) {
+  const [appearance, setAppearance] = useState(initialAppearance);
+  const [savingAppearance, setSavingAppearance] = useState(false);
   const [page, setPage] = useState<Page>('Home');
   const [projects, setProjects] = useState<Summary[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
@@ -578,6 +607,15 @@ export function App() {
   const pollBusy = Object.keys(jobs).length > 0 || batch.running;
 
   const notify = useCallback((value: string) => setMessage(value), []);
+  async function changeAppearance(value: Appearance) {
+    if (value === appearance || savingAppearance) return;
+    setSavingAppearance(true);
+    try {
+      if (isTauri()) await api.setAppearance(value);
+      document.documentElement.dataset.appearance = value;
+      setAppearance(value);
+    } catch (error) { notify(String(error)); } finally { setSavingAppearance(false); }
+  }
   const bandit = useBanditSetup(page === 'Settings', pollBusy, notify);
   const checkAppUpdate = useCallback(async (manual = false) => {
     if (checkingRef.current) return;
@@ -721,7 +759,7 @@ export function App() {
     await updateList();
   }
   function updateProject(action: Promise<Detail>) {
-    void action.then(value => {
+    return action.then(value => {
       if (activeRef.current === value.summary.id) setDetail(value);
       return updateList();
     }).catch(error => notify(String(error)));
@@ -748,7 +786,7 @@ export function App() {
   const filtered = projects.filter(item => (!folder || item.folder === folder) && item.name.toLowerCase().includes(query.trim().toLowerCase()));
 
   return <div className="app-frame">
-    <WindowBar/>
+    <WindowBar appearance={appearance} savingAppearance={savingAppearance} changeAppearance={value => void changeAppearance(value)}/>
     <div className="app-body">
       <aside className="sidebar">
         <nav aria-label="Main navigation">{nav.map(({ name, icon: Icon }) =>
@@ -789,6 +827,7 @@ export function App() {
             </>}
           </main>
           : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify} bandit={bandit}
+              appearance={appearance} savingAppearance={savingAppearance} changeAppearance={value => void changeAppearance(value)}
               backToProject={returnProject ? () => openProject(returnProject) : undefined}
               appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing || bandit.pending === 'install', error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
       </div>
