@@ -23,9 +23,11 @@ const ENDPOINT: &str = "https://ark.ap-southeast.bytepluses.com/api/v3/contents/
 const RATE_PER_OUTPUT_MINUTE_USD: f64 = 0.05;
 const CHUNK_MS: u64 = 240_000;
 const PADDING_MS: u64 = 500;
+const MIN_INPUT_MS: u64 = 2_100;
+const MAX_INPUT_BYTES: u64 = 90_000_000;
 const SAMPLE_RATE_PER_MS: u64 = SAMPLE_RATE as u64 / 1000;
 const MAX_DOWNLOAD_BYTES: u64 = 128_000_000;
-const PROMPT: &str = "Separate the source audio into two time-aligned tracks. Put all spoken dialogue in one speaker track. Put the original music, ambience and all sound effects together in one composite track, excluding spoken dialogue. Keep the original timing and mix levels, and include silence wherever a track has no matching sound. Preserve the original sounds without generating new audio.";
+const PROMPT: &str = "Separate this recording into two synchronized tracks: all spoken dialogue in the first, and all original music, ambience, and sound effects together in the second. Preserve timing and leave silence where a track has no sound.";
 
 pub(crate) struct SeedAudio {
     client: Client,
@@ -64,24 +66,17 @@ impl SeedAudio {
         Ok(())
     }
 
-    pub async fn separate(&self, wav: &Path, project: &Path) -> Result<Receipt> {
+    pub async fn separate(&self, input: &Path, project: &Path) -> Result<Receipt> {
         self.require_online()?;
         let provider = Provider::Byteplus;
         let key = provider.key().context(
             "Save your BytePlus ModelArk key in API Keys and activate Seed Audio 1.5 in ModelArk",
         )?;
-        let wav = std::fs::read(wav)?;
-        let request = self.client.post(ENDPOINT).bearer_auth(key).json(&json!({
-            "model": MODEL,
-            "content": [
-                {"type": "text", "text": PROMPT},
-                {"type": "audio_url", "role": "separate_audio", "audio_url": {
-                    "url": format!("data:audio/wav;base64,{}", STANDARD.encode(wav))
-                }}
-            ],
-            "output_format": "wav",
-            "audio_config": {"sample_rate": SAMPLE_RATE}
-        }));
+        let request = self
+            .client
+            .post(ENDPOINT)
+            .bearer_auth(key)
+            .json(&separation_body(input)?);
         let reply: Value = rate_limit::send(provider, MODEL, request, Some(project))
             .await?
             .json()
@@ -149,6 +144,31 @@ impl SeedAudio {
     }
 }
 
+fn separation_body(input: &Path) -> Result<Value> {
+    let format = input
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| matches!(*value, "mp3" | "wav"))
+        .context("Seed Audio 1.5 expects a WAV or MP3 upload")?;
+    let size = input.metadata()?.len();
+    ensure!(
+        size > 0 && size <= MAX_INPUT_BYTES,
+        "Seed Audio 1.5 upload must be between 1 byte and 90 MB"
+    );
+    let audio = std::fs::read(input)?;
+    Ok(json!({
+        "model": MODEL,
+        "content": [
+            {"type": "text", "text": PROMPT},
+            {"type": "audio_url", "role": "separate_audio", "audio_url": {
+                "url": format!("data:audio/{format};base64,{}", STANDARD.encode(audio))
+            }}
+        ],
+        "output_format": "wav",
+        "audio_config": {"sample_rate": 44_100}
+    }))
+}
+
 fn receipt(reply: Value, timestamp: Duration) -> Receipt {
     let metrics = reply["usage"].clone();
     let estimated_usd = metrics["duration_ms"]
@@ -196,7 +216,7 @@ pub(crate) struct Chunk {
 
 impl Chunk {
     pub fn input_ms(&self) -> u64 {
-        self.length_ms.max(2_000)
+        self.length_ms.max(MIN_INPUT_MS)
     }
 
     pub fn validate_download(&self, path: &Path) -> Result<()> {
@@ -290,5 +310,31 @@ fn output_spec() -> WavSpec {
         sample_rate: SAMPLE_RATE,
         bits_per_sample: 32,
         sample_format: SampleFormat::Float,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_only_separation_fields_and_the_correct_inline_media_type() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        for format in ["mp3", "wav"] {
+            let input = scratch.path().join(format!("input.{format}"));
+            std::fs::write(&input, [1, 2, 3])?;
+            let request = separation_body(&input)?;
+            assert_eq!(request["model"], MODEL);
+            assert_eq!(request["content"].as_array().unwrap().len(), 2);
+            assert_eq!(request["content"][1]["type"], "audio_url");
+            assert_eq!(request["content"][1]["role"], "separate_audio");
+            assert_eq!(
+                request["content"][1]["audio_url"]["url"].as_str(),
+                Some(format!("data:audio/{format};base64,AQID").as_str())
+            );
+            assert_eq!(request["output_format"], "wav");
+            assert_eq!(request["audio_config"], json!({"sample_rate": 44100}));
+        }
+        Ok(())
     }
 }

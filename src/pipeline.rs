@@ -731,16 +731,21 @@ impl<'a> Job<'a> {
                 let receipt = if let Some(receipt) = cached.filter(Receipt::downloadable) {
                     receipt
                 } else {
-                    let input = scratch.path().join("input.wav");
-                    media::soundtrack_chunk(
+                    let input = media::seed_audio_input(
                         tools,
                         normalized,
-                        &input,
+                        scratch.path(),
                         chunk.start_ms,
                         chunk.input_ms(),
                     )
                     .await?;
-                    let receipt = client.separate(&input, self.path).await?;
+                    let receipt = client.separate(&input, self.path).await.with_context(|| {
+                        format!(
+                            "Seed Audio separation failed on chunk {} of {total} ({} ms of input)",
+                            index + 1,
+                            chunk.input_ms()
+                        )
+                    })?;
                     storage::save(&receipt_path, &receipt)?;
                     self.record(key.clone(), receipt.usage.clone(), CostStage::Separation)?;
                     receipt

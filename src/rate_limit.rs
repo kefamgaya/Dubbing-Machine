@@ -37,6 +37,16 @@ pub(crate) async fn send(
             .with_context(|| format!("Call {} ({model})", provider.label()))?;
         let status = response.status();
         if status != StatusCode::TOO_MANY_REQUESTS {
+            if !status.is_success() && matches!(provider, Provider::Byteplus) {
+                let request_id = ["x-request-id", "x-tt-logid"]
+                    .into_iter()
+                    .filter_map(|name| response.headers().get(name))
+                    .filter_map(|value| value.to_str().ok())
+                    .find_map(safe_identifier)
+                    .map(str::to_owned);
+                let body: Value = response.json().await.unwrap_or_default();
+                return Err(byteplus_error(model, status, &body, request_id.as_deref()));
+            }
             ensure!(
                 status.is_success(),
                 "{} ({model}) returned HTTP {status}",
@@ -90,6 +100,98 @@ pub(crate) async fn send(
         tokio::time::sleep(delay).await;
     }
     unreachable!()
+}
+
+fn byteplus_error(
+    model: &str,
+    status: StatusCode,
+    body: &Value,
+    request_id: Option<&str>,
+) -> anyhow::Error {
+    let code = body
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .and_then(safe_identifier);
+    let mut error = format!("BytePlus ({model}) returned HTTP {status}");
+    if let Some(code) = code {
+        error.push_str(&format!(" [{code}]"));
+    }
+    if let Some(id) = request_id {
+        error.push_str(&format!(" (request ID: {id})"));
+    }
+    if status == StatusCode::BAD_REQUEST
+        && code.is_some_and(|value| {
+            [
+                "InvalidParameter",
+                "MissingParameter",
+                "InvalidArgumentError",
+            ]
+            .iter()
+            .any(|prefix| value.starts_with(prefix))
+        })
+        && let Some(reason) = byteplus_validation_detail(body)
+    {
+        error.push_str(&format!(". {reason}"));
+    }
+    let hint = match code {
+        Some("ModelNotOpen" | "OperationDenied.ServiceNotOpen") => {
+            "Activate Seed Audio 1.5 in ModelArk for Asia Pacific (Johor)."
+        }
+        Some("InvalidEndpointOrModel.NotFound") => {
+            "Check that your standard ModelArk API key can access Seed Audio 1.5 in Asia Pacific (Johor)."
+        }
+        Some("InvalidEndpointOrModel.ModelIDAccessDisabled") => {
+            "BytePlus requires a custom endpoint ID for this account. Dubbing Machine currently calls the public model ID."
+        }
+        Some("AuthenticationError") => {
+            "Save a valid standard ModelArk key from Asia Pacific (Johor) under API Keys."
+        }
+        _ => "",
+    };
+    if !hint.is_empty() {
+        error.push_str(&format!(". {hint}"));
+    }
+    anyhow::Error::msg(error)
+}
+
+fn byteplus_validation_detail(body: &Value) -> Option<&str> {
+    let detail = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)?
+        .trim();
+    // Validation errors may echo media URLs or inline audio. Keep only short plain text.
+    if detail.is_empty()
+        || detail.len() > 512
+        || detail
+            .bytes()
+            .any(|byte| !byte.is_ascii_graphic() && byte != b' ')
+    {
+        return None;
+    }
+    let lower = detail.to_ascii_lowercase();
+    let end = lower.find("request id:").unwrap_or(detail.len());
+    let detail = detail[..end].trim_end();
+    let sensitive = [
+        "http:", "https:", "tos:", "file:", "data:", "base64,", "bearer ", "sk-", "api key",
+        "api_key",
+    ];
+    if sensitive.iter().any(|&text| lower[..end].contains(text))
+        || detail
+            .split_ascii_whitespace()
+            .any(|token| token.len() > 64)
+    {
+        return None;
+    }
+    (!detail.is_empty()).then_some(detail)
+}
+
+fn safe_identifier(value: &str) -> Option<&str> {
+    (!value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)))
+    .then_some(value)
 }
 
 fn header_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
@@ -156,6 +258,41 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn reports_byteplus_access_codes_and_request_ids() {
+        let response = json!({
+            "error": {
+                "code": "InvalidEndpointOrModel.ModelIDAccessDisabled",
+                "message": "Request metadata should stay out of progress.json"
+            }
+        });
+        let error = byteplus_error("fixture", StatusCode::NOT_FOUND, &response, Some("req-123"))
+            .to_string();
+        assert!(error.contains("InvalidEndpointOrModel.ModelIDAccessDisabled"));
+        assert!(error.contains("request ID: req-123"));
+        assert!(error.contains("requires a custom endpoint ID"));
+        assert!(!error.contains("Request metadata"));
+        assert_eq!(safe_identifier("line\nbreak"), None);
+    }
+
+    #[test]
+    fn includes_validation_detail_without_exposing_inline_audio() {
+        let error = |message: &str| {
+            byteplus_error(
+                "fixture",
+                StatusCode::BAD_REQUEST,
+                &json!({"error":{"code":"InvalidParameter","message":message}}),
+                Some("req-123"),
+            )
+            .to_string()
+        };
+        assert!(
+            error("Unsupported sample_rate. Request ID: req-123")
+                .ends_with("Unsupported sample_rate.")
+        );
+        assert!(!error("Invalid audio data:audio/mp3;base64,AAAA").contains("AAAA"));
+    }
 
     #[test]
     fn reads_provider_retry_and_quota_details() {

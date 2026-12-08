@@ -21,6 +21,7 @@ pub struct MediaTools {
     pub ffmpeg: PathBuf,
     pub ffprobe: PathBuf,
     pub(crate) h264_encoder: bool,
+    pub(crate) mp3_encoder: bool,
     pub(crate) offline: bool,
 }
 
@@ -66,6 +67,7 @@ impl MediaTools {
             ffmpeg,
             ffprobe,
             h264_encoder: has_encoder("libx264"),
+            mp3_encoder: has_encoder("libmp3lame"),
             offline: false,
         })
     }

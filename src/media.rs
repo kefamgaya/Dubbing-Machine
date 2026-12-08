@@ -98,27 +98,47 @@ pub async fn audio_chunk(
     .await
 }
 
-pub(crate) async fn soundtrack_chunk(
+pub(crate) async fn seed_audio_input(
     tools: &MediaTools,
     source: &Path,
-    output: &Path,
+    directory: &Path,
     start_ms: u64,
     length_ms: u64,
-) -> Result<()> {
-    transcode(
-        tools,
-        source,
-        output,
-        &[
-            "-ss",
-            &seconds(start_ms),
-            "-af",
-            "apad",
-            "-t",
-            &seconds(length_ms),
-        ],
-    )
-    .await
+) -> Result<PathBuf> {
+    let mut cmd = ffmpeg(tools);
+    cmd.args([
+        "-protocol_whitelist",
+        "file,pipe",
+        "-ss",
+        &seconds(start_ms),
+        "-i",
+    ])
+    .arg(source)
+    .args([
+        "-map",
+        "0:a:0",
+        "-map_metadata",
+        "-1",
+        "-vn",
+        "-af",
+        "apad",
+        "-t",
+        &seconds(length_ms),
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+    ]);
+    let output = if tools.mp3_encoder {
+        cmd.args(["-c:a", "libmp3lame", "-b:a", "224k"]);
+        directory.join("input.mp3")
+    } else {
+        cmd.args(["-c:a", "pcm_s16le"]);
+        directory.join("input.wav")
+    };
+    cmd.arg(&output);
+    run(cmd).await.context("Prepare audio for Seed Audio 1.5")?;
+    Ok(output)
 }
 
 pub async fn align_speech(
