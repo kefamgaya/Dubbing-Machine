@@ -146,6 +146,9 @@ fn byteplus_error(
         Some("AuthenticationError") => {
             "Save a valid standard ModelArk key from Asia Pacific (Johor) under API Keys."
         }
+        Some("OutputAudioSensitiveContentDetected.PolicyViolation") => {
+            "BytePlus flagged the separated audio for a possible copyright restriction. If you have rights to the audio, use BandIt for local separation or share the request ID with BytePlus Support for review."
+        }
         _ => "",
     };
     if !hint.is_empty() {
@@ -292,6 +295,23 @@ mod tests {
                 .ends_with("Unsupported sample_rate.")
         );
         assert!(!error("Invalid audio data:audio/mp3;base64,AAAA").contains("AAAA"));
+    }
+
+    #[test]
+    fn explains_byteplus_output_copyright_flag() {
+        let response = json!({
+            "error": {"code": "OutputAudioSensitiveContentDetected.PolicyViolation"}
+        });
+        let error = byteplus_error(
+            "fixture",
+            StatusCode::BAD_REQUEST,
+            &response,
+            Some("req-123"),
+        )
+        .to_string();
+        assert!(error.contains("possible copyright restriction"));
+        assert!(error.contains("use BandIt for local separation"));
+        assert!(error.contains("request ID: req-123"));
     }
 
     #[test]

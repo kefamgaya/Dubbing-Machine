@@ -183,6 +183,7 @@ svg { flex-shrink: 0; }
 .workflow-hint { margin-top: 6px; }
 .soundtrack-error { border: 1px solid #f0d5cf; background: #fef6f4; color: #882c20; border-radius: 9px; padding: 10px; margin-top: 10px; line-height: 1.45; font-size: 12px; }
 .soundtrack-error details { margin-top: 5px; overflow-wrap: anywhere; }
+.soundtrack-error > .button { margin-top: 8px; min-height: 34px; font-size: 12px; }
 .soundtrack-error summary { cursor: pointer; font-weight: 650; }
 .soundtrack-error details p { margin-top: 5px; white-space: pre-wrap; }
 .thin-progress { display: block; width: 100%; max-width: 370px; height: 5px; margin-top: 5px; border-radius: 4px; background: #dfe2ea; overflow: hidden; }

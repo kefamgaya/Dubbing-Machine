@@ -381,6 +381,8 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const usesSeedAudio = detail.models.separation_model === 'seed_audio';
   const workflowLocked = !!busy || savingSeparator;
   const soundtrackError = !busy && soundtrackStage && progress.last_error;
+  const seedCopyrightFlag = usesSeedAudio && soundtrackError
+    && soundtrackError.includes('[OutputAudioSensitiveContentDetected.PolicyViolation]');
   const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
   const wait = busy ? progress.rate_limit : null;
   const retrySeconds = wait ? Math.max(0, Math.ceil((wait.retry_at_ms - Date.now()) / 1000)) : 0;
@@ -457,7 +459,8 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
             ? 'The first run may download the local model and runtime.'
             : 'BandIt is separating the original track on this device.'}</p>}
           {soundtrackError ? <div className="soundtrack-error">
-            <p role="alert">Soundtrack separation stopped. {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
+            <p role="alert">{seedCopyrightFlag ? 'BytePlus flagged the separated audio for a possible copyright restriction.' : 'Soundtrack separation stopped.'} {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
+            {seedCopyrightFlag && <button className="button secondary" disabled={workflowLocked} onClick={() => void chooseSeparator('bandit')}>Switch to BandIt</button>}
             <details><summary>See error details</summary><p>{soundtrackError}</p></details>
           </div> : progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
           {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
