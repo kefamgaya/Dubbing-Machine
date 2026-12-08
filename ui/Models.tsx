@@ -1,6 +1,6 @@
 import { useId } from 'react';
 import { AudioLines, Languages, Layers, Mic, RotateCcw } from 'lucide-react';
-import type { InferenceProvider, ModelConfig, SeparationModel } from './api';
+import { mdxModels, type InferenceProvider, type ModelConfig, type SeparationModel } from './api';
 
 export const recommendedModels: ModelConfig = {
   separation_model: 'bandit',
@@ -79,6 +79,11 @@ export function SeparatorPicker({ value, change, disabled }: { value: Separation
   return <label>Audio separator
     <select value={value} disabled={disabled} onChange={e => change(e.target.value as SeparationModel)}>
       <option value="bandit">BandIt v2 · Offline</option>
+      <optgroup label="Local MDX-Net">
+        {Object.entries(mdxModels).map(([model, name]) => <option key={model} value={model}>
+          {name}{model === 'kim_vocal2' ? ' · Recommended MDX' : ''}
+        </option>)}
+      </optgroup>
       <option value="seed_audio">Seed Audio 1.5 · ByteDance</option>
     </select>
   </label>;

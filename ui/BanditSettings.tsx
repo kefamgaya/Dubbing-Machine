@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Download, Layers, LoaderCircle } from 'lucide-react';
-import { api, type BanditDevice, type BanditProgress, type BanditStatus } from './api';
+import { api, type BanditDevice, type SetupProgress, type BanditStatus } from './api';
 
 export function useBanditSetup(open: boolean, projectRunning: boolean, notify: (message: string) => void) {
   const [status, setStatus] = useState<BanditStatus>();
-  const [progress, setProgress] = useState<BanditProgress>();
+  const [progress, setProgress] = useState<SetupProgress>();
   const [pending, setPending] = useState<'status' | 'device' | 'install'>();
   const [error, setError] = useState('');
 

@@ -77,6 +77,7 @@ pub struct Settings {
     pub default_voice: String,
     pub workflow: Workflow,
     pub bandit_device: BanditDevice,
+    pub mdx_device: BanditDevice,
     pub separation_model: SeparationModel,
     pub gemini_rates: BTreeMap<String, GeminiRates>,
 }
@@ -96,18 +97,24 @@ impl Default for Settings {
             default_voice: "Kore".into(),
             workflow: Workflow::Automatic,
             bandit_device: BanditDevice::Cpu,
+            mdx_device: BanditDevice::Cpu,
             separation_model: SeparationModel::Bandit,
             gemini_rates: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeparationModel {
     #[default]
     Bandit,
     SeedAudio,
+    KimVocal2,
+    KimVocal1,
+    MdxVocFt,
+    MdxMain,
+    MdxNet3,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]

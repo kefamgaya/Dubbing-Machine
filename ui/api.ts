@@ -47,7 +47,15 @@ export interface ModelConfig {
   speech_model: string;
   openrouter_speech_model: string;
 }
-export type SeparationModel = 'bandit' | 'seed_audio';
+export const mdxModels = {
+  kim_vocal2: 'Kim Vocal 2',
+  kim_vocal1: 'Kim Vocal 1',
+  mdx_voc_ft: 'UVR-MDX-NET-Voc_FT',
+  mdx_main: 'UVR-MDX-NET Main',
+  mdx_net3: 'UVR-MDX-NET 3',
+} as const;
+export type MdxModel = keyof typeof mdxModels;
+export type SeparationModel = 'bandit' | 'seed_audio' | MdxModel;
 export interface VoiceMatch {
   voice: string;
   suggested_voice: string;
@@ -67,7 +75,11 @@ export type BanditDevice = 'cpu' | 'cuda';
 export interface BanditStatus {
   device: BanditDevice; cuda_supported: boolean; model_installed: boolean; runtime_installed: boolean;
 }
-export type BanditProgress = { stage: 'downloading_model'; downloaded: number; total: number } | { stage: 'installing_runtime' };
+export interface MdxStatus {
+  device: BanditDevice; cuda_supported: boolean; runtime_installed: boolean;
+  models: { model: MdxModel; bytes: number; installed: boolean }[];
+}
+export type SetupProgress = { stage: 'downloading_model'; downloaded: number; total: number } | { stage: 'installing_runtime' };
 export type UpdateStatus = { status: 'current' } | { status: 'ready'; version: string };
 export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode; folder: string | null }
 
@@ -99,10 +111,17 @@ export const api = {
   savePreferences: (preferences: Preferences) => invoke<void>('save_preferences', { preferences }),
   banditStatus: () => invoke<BanditStatus>('bandit_status'),
   banditDevice: (device: BanditDevice) => invoke<BanditStatus>('set_bandit_device', { device }),
-  installBandit: (progress: (value: BanditProgress) => void) => {
-    const onProgress = new Channel<BanditProgress>();
+  installBandit: (progress: (value: SetupProgress) => void) => {
+    const onProgress = new Channel<SetupProgress>();
     onProgress.onmessage = progress;
     return invoke<BanditStatus>('install_bandit', { onProgress });
+  },
+  mdxStatus: () => invoke<MdxStatus>('mdx_status'),
+  mdxDevice: (device: BanditDevice) => invoke<MdxStatus>('set_mdx_device', { device }),
+  installMdx: (model: MdxModel, progress: (value: SetupProgress) => void) => {
+    const onProgress = new Channel<SetupProgress>();
+    onProgress.onmessage = progress;
+    return invoke<MdxStatus>('install_mdx', { model, onProgress });
   },
   keys: () => invoke<[boolean, boolean, boolean]>('key_status'),
   key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),

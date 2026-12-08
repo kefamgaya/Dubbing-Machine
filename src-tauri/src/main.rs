@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use dubbing_machine::{
     cost::{self, CostReport},
-    media,
+    mdx, media,
     pipeline::{self, ManualStage, RunMode, Through},
     project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
     providers::{BanditDevice, CloudInference, Provider, SeparationModel, Settings, Workflow},
@@ -849,6 +849,43 @@ async fn install_bandit(
 }
 
 #[tauri::command]
+fn mdx_status(library: State<'_, Library>) -> Ipc<mdx::Availability> {
+    ipc(library
+        .settings()
+        .and_then(|settings| mdx::status(settings.mdx_device)))
+}
+
+#[tauri::command]
+fn set_mdx_device(library: State<'_, Library>, device: BanditDevice) -> Ipc<mdx::Availability> {
+    ipc((|| {
+        let _lock = project::lock(&library.root)?;
+        let availability = mdx::status(device)?;
+        let mut settings = library.settings()?;
+        settings.mdx_device = device;
+        storage::save(&library.root.join("settings.json"), &settings)?;
+        Ok(availability)
+    })())
+}
+
+#[tauri::command]
+async fn install_mdx(
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    model: SeparationModel,
+    on_progress: tauri::ipc::Channel<separation::SetupProgress>,
+) -> Ipc<mdx::Availability> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let device = library.settings()?.mdx_device;
+        mdx::install(model, device, move |progress| {
+            let _ = on_progress.send(progress);
+        })
+        .await
+    }
+    .await)
+}
+
+#[tauri::command]
 async fn key_status() -> Ipc<[bool; 3]> {
     tauri::async_runtime::spawn_blocking(|| {
         [Provider::Gemini, Provider::OpenRouter, Provider::Byteplus].map(Provider::has_key)
@@ -1066,6 +1103,9 @@ fn main() {
             bandit_status,
             set_bandit_device,
             install_bandit,
+            mdx_status,
+            set_mdx_device,
+            install_mdx,
             key_status,
             save_key,
             reveal_project,

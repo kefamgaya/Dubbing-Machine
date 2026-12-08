@@ -1,5 +1,6 @@
 use crate::{
     cost::CostStage,
+    mdx,
     media::{self, Clip},
     project::{self, Progress, Project, Segment, Speakers, Stage, TranslatedSegment, Translation},
     providers::{
@@ -121,6 +122,7 @@ pub fn has_separated_soundtrack(path: &Path, model: SeparationModel) -> bool {
                 .all(|path| path.is_file())
         }
         SeparationModel::SeedAudio => folder.join(seed_audio::BACKGROUND).is_file(),
+        _ => folder.join(mdx::BACKGROUND).is_file(),
     }
 }
 
@@ -128,6 +130,11 @@ fn soundtrack_cache(path: &Path, model: SeparationModel) -> PathBuf {
     path.join("audio").join(match model {
         SeparationModel::Bandit => "bandit-v2",
         SeparationModel::SeedAudio => seed_audio::FOLDER,
+        model => {
+            mdx::model(model)
+                .expect("MDX-Net model catalog entry")
+                .folder
+        }
     })
 }
 
@@ -640,6 +647,7 @@ impl<'a> Job<'a> {
                 (stems.music, Some(stems.effects))
             }
             SeparationModel::SeedAudio => (folder.join(seed_audio::BACKGROUND), None),
+            _ => (folder.join(mdx::BACKGROUND), None),
         };
         Ok(Some(media::Soundtrack::Separated {
             original: normalized,
@@ -654,6 +662,7 @@ impl<'a> Job<'a> {
             SeparationModel::SeedAudio => {
                 seed_audio::validate(&folder.join(seed_audio::BACKGROUND), duration_ms)
             }
+            _ => mdx::validate(&folder.join(mdx::BACKGROUND), duration_ms),
         }
         .with_context(|| {
             format!(
@@ -682,6 +691,23 @@ impl<'a> Job<'a> {
             return self
                 .separate_seed_audio(normalized, folder, duration_ms, separating)
                 .await;
+        }
+        if let Some(model) = mdx::model(settings.separation_model) {
+            let separator =
+                mdx::Separator::prepare(model, settings.mdx_device, tools.offline, |_| {}).await?;
+            let staging = self.path.join(".work").join(model.folder);
+            fs::create_dir_all(&staging)?;
+            let background = staging.join(mdx::BACKGROUND);
+            self.checkpoint(separating, 0, 0)?;
+            separator
+                .separate(normalized, &background, |done, total| {
+                    self.checkpoint(separating, done, total)
+                })
+                .await?;
+            mdx::validate(&background, duration_ms)?;
+            fs::create_dir_all(folder)?;
+            fs::rename(background, folder.join(mdx::BACKGROUND))?;
+            return Ok(());
         }
         ensure!(
             !folder.try_exists()?,

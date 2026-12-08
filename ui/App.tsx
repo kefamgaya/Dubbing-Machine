@@ -10,9 +10,10 @@ import {
 } from 'lucide-react';
 import { ModelFields, recommendedModels, SeparatorPicker } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
+import { MdxSettings } from './MdxSettings';
 import { BatchDubbing, useBatchDubbing } from './BatchDubbing';
 import { SystemUsage } from './SystemUsage';
-import { api, asset, duration, providerName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
+import { api, asset, duration, providerName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type MdxModel, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
@@ -354,7 +355,7 @@ function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: (
 }
 
 const soundtrackCopy: Record<Detail['soundtrack'], string> = {
-  automatic: 'BandIt separates the audio before transcription so the dub can keep the music and effects.',
+  automatic: 'Separate the audio on this device to keep the music and effects in the dub.',
   separated: 'Music and effects are saved and ready to reuse.',
   provided: 'Your music and effects track will be used.',
   original: 'The original audio is kept when there’s no dialogue.',
@@ -379,6 +380,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
   const soundtrackStage = firstSoundtrackStage || progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
   const audioReady = detail.soundtrack !== 'automatic';
   const usesSeedAudio = detail.models.separation_model === 'seed_audio';
+  const usesBandit = detail.models.separation_model === 'bandit';
   const workflowLocked = !!busy || savingSeparator;
   const soundtrackError = !busy && soundtrackStage && progress.last_error;
   const seedCopyrightFlag = usesSeedAudio && soundtrackError
@@ -445,7 +447,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
                 ? detail.soundtrack === 'automatic' ? 'Sends source audio to BytePlus for paid separation.' : 'Music and effects are saved locally.'
                 : soundtrackCopy[detail.soundtrack]}</p>
               {detail.soundtrack === 'automatic' && <button className="text-button" onClick={usesSeedAudio ? openKeys : openSoundtrackSettings}>
-                {usesSeedAudio ? 'Manage BytePlus key' : 'BandIt setup'} <ArrowRight size={13}/>
+                {usesSeedAudio ? 'Manage BytePlus key' : usesBandit ? 'BandIt setup' : 'MDX-Net setup'} <ArrowRight size={13}/>
               </button>}
             </div>
           </div>
@@ -457,7 +459,7 @@ function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVid
           {busy && progress.total > 0 && <progress className="workflow-progress" aria-label={title[progress.stage]} value={progress.completed} max={progress.total}/>}
           {busy && soundtrackStage && <p className="workflow-hint">{usesSeedAudio ? 'BytePlus is separating the source audio into dialogue and background.' : progress.stage === 'preparing_separator' || progress.stage === 'preparing_soundtrack'
             ? 'The first run may download the local model and runtime.'
-            : 'BandIt is separating the original track on this device.'}</p>}
+            : 'The local model is separating the soundtrack on this device.'}</p>}
           {soundtrackError ? <div className="soundtrack-error">
             <p role="alert">{seedCopyrightFlag ? 'BytePlus flagged the separated audio for a possible copyright restriction.' : 'Soundtrack separation stopped.'} {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
             {seedCopyrightFlag && <button className="button secondary" disabled={workflowLocked} onClick={() => void chooseSeparator('bandit')}>Switch to BandIt</button>}
@@ -490,11 +492,14 @@ type AppUpdateControl = {
   check: () => void; install: () => void;
 };
 
-function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, bandit, backToProject, appearance, savingAppearance, changeAppearance }: {
+function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, bandit, mdxModel, mdxBusy, setMdxInstalling, backToProject, appearance, savingAppearance, changeAppearance }: {
   page: 'Voices' | 'Presets' | 'Settings'; preferences: Preferences;
   onSave: (value: Preferences) => Promise<void>; openKeys: () => void; notify: (message: string) => void;
   appUpdate: AppUpdateControl;
   bandit: ReturnType<typeof useBanditSetup>;
+  mdxModel: MdxModel;
+  mdxBusy: boolean;
+  setMdxInstalling: (installing: boolean) => void;
   backToProject?: () => void;
   appearance: Appearance;
   savingAppearance: boolean;
@@ -524,6 +529,7 @@ function ConfigPage({ page, preferences, onSave, openKeys, notify, appUpdate, ba
         </div>
       </section>
       <BanditSettings setup={bandit}/>
+      <MdxSettings initialModel={mdxModel} busy={mdxBusy} installState={setMdxInstalling} notify={notify}/>
     </>}
     <form className={`workspace-card preferences form ${page === "Settings" ? "settings-card" : ""}`} onSubmit={store}>
       {page === 'Voices' ? <>
@@ -597,6 +603,7 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
   const [updateResult, setUpdateResult] = useState<UpdateStatus>();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [mdxInstalling, setMdxInstalling] = useState(false);
   const [updateError, setUpdateError] = useState('');
   const checkingRef = useRef(false);
   const announcedVersion = useRef<string | undefined>(undefined);
@@ -620,6 +627,8 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
     } catch (error) { notify(String(error)); } finally { setSavingAppearance(false); }
   }
   const bandit = useBanditSetup(page === 'Settings', pollBusy, notify);
+  const setupModel = (returnProject && detail ? detail.models : preferences.models).separation_model;
+  const mdxModel = setupModel === 'bandit' || setupModel === 'seed_audio' ? 'kim_vocal2' : setupModel;
   const checkAppUpdate = useCallback(async (manual = false) => {
     if (checkingRef.current) return;
     checkingRef.current = true;
@@ -830,9 +839,10 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
             </>}
           </main>
           : <ConfigPage key={page} page={page} preferences={preferences} onSave={async value => { await api.savePreferences(value); setPreferences(value); }} openKeys={() => setKeys(true)} notify={notify} bandit={bandit}
+              mdxModel={mdxModel} mdxBusy={pollBusy || mdxInstalling || installingUpdate} setMdxInstalling={setMdxInstalling}
               appearance={appearance} savingAppearance={savingAppearance} changeAppearance={value => void changeAppearance(value)}
               backToProject={returnProject ? () => openProject(returnProject) : undefined}
-              appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing || bandit.pending === 'install', error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
+              appUpdate={{ result: updateResult, checking: checkingUpdate, installing: installingUpdate, processing: pollBusy || !!importing || bandit.pending === 'install' || mdxInstalling, error: updateError, check: () => void checkAppUpdate(true), install: () => void installAppUpdate() }}/>}
       </div>
     </div>
     {importing && <ImportDialog key={importing.source} request={importing} folders={folders} close={() => setImporting(undefined)} submit={importProject}/>}

@@ -1,4 +1,5 @@
 pub mod cost;
+pub mod mdx;
 pub mod media;
 pub mod pipeline;
 pub mod project;

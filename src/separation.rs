@@ -259,51 +259,60 @@ impl Separator {
         &self,
         source: &Path,
         output: &Stems,
-        mut progress: impl FnMut(usize, usize) -> Result<()>,
+        progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         let _local_slot = updates::lock_with_timeout(
             &self.model.with_file_name("inference.lock"),
             Duration::from_secs(12 * 3600),
         )
         .await?;
-        let log = tempfile::tempfile()?;
-        let mut child = local_command(&self.python)
+        let mut command = local_command(&self.python);
+        command
             .args(["-I", "-c", include_str!("bandit_runner.py")])
             .arg(source)
             .arg(&self.model)
             .arg(MODEL_SHA)
             .arg(self.device)
-            .args(output.paths())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(log.try_clone()?))
-            .spawn()
-            .context("Start the local BandIt separator")?;
-        let mut lines =
-            BufReader::new(child.stdout.take().context("Read BandIt progress")?).lines();
-        while let Some(line) = lines.next_line().await? {
-            if let Some((done, total)) = line.split_once('/')
-                && let (Ok(done), Ok(total)) = (done.parse(), total.parse())
-            {
-                progress(done, total)?;
-            }
-        }
-        if !child.wait().await?.success() {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut log = log;
-            let end = log.metadata()?.len();
-            log.seek(SeekFrom::Start(end.saturating_sub(2000)))?;
-            let mut message = Vec::new();
-            log.read_to_end(&mut message)?;
-            bail!(
-                "Local BandIt separation failed. {}",
-                String::from_utf8_lossy(&message).trim()
-            );
-        }
-        Ok(())
+            .args(output.paths());
+        run_separator(command, "BandIt", progress).await
     }
 }
 
-async fn run_uv(uv: &Path, root: &Path, args: impl FnOnce(&mut Command)) -> Result<()> {
+pub(crate) async fn run_separator(
+    mut command: Command,
+    name: &str,
+    mut progress: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut log = tempfile::tempfile()?;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(log.try_clone()?))
+        .spawn()
+        .with_context(|| format!("Start the local {name} separator"))?;
+    let mut lines =
+        BufReader::new(child.stdout.take().context("Read separation progress")?).lines();
+    while let Some(line) = lines.next_line().await? {
+        if let Some((done, total)) = line.split_once('/')
+            && let (Ok(done), Ok(total)) = (done.parse(), total.parse())
+        {
+            progress(done, total)?;
+        }
+    }
+    if !child.wait().await?.success() {
+        let end = log.metadata()?.len();
+        log.seek(SeekFrom::Start(end.saturating_sub(2000)))?;
+        let mut message = Vec::new();
+        log.read_to_end(&mut message)?;
+        bail!(
+            "Local {name} separation failed. {}",
+            String::from_utf8_lossy(&message).trim()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_uv(uv: &Path, root: &Path, args: impl FnOnce(&mut Command)) -> Result<()> {
     let temporary = tempfile::tempdir_in(root)?;
     let mut command = local_command(uv);
     command
@@ -321,17 +330,17 @@ async fn run_uv(uv: &Path, root: &Path, args: impl FnOnce(&mut Command)) -> Resu
     let result = command
         .output()
         .await
-        .context("Install the local BandIt runtime")?;
+        .context("Install the local audio runtime")?;
     let log = &result.stderr[result.stderr.len().saturating_sub(2400)..];
     ensure!(
         result.status.success(),
-        "BandIt setup failed. {}",
+        "Local audio runtime setup failed. {}",
         String::from_utf8_lossy(log).trim()
     );
     Ok(())
 }
 
-fn local_command(program: &Path) -> Command {
+pub(crate) fn local_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.kill_on_drop(true);
     #[cfg(windows)]
@@ -339,7 +348,7 @@ fn local_command(program: &Path) -> Command {
     command
 }
 
-async fn install_uv(root: &Path, scratch: &Path) -> Result<PathBuf> {
+pub(crate) async fn install_uv(root: &Path, scratch: &Path) -> Result<PathBuf> {
     let name = tools::executable("uv");
     let directory = root.join(format!("uv-{UV_VERSION}"));
     let uv = directory.join(&name);
@@ -368,7 +377,7 @@ async fn install_uv(root: &Path, scratch: &Path) -> Result<PathBuf> {
             "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
         ),
         (os, arch) => bail!(
-            "Automatic BandIt setup is unavailable for {os}/{arch}. Supply audio/background.wav to render."
+            "Automatic local audio runtime setup is unavailable for {os}/{arch}. Supply audio/background.wav to render."
         ),
     };
     let archive = scratch.join("uv-archive");
