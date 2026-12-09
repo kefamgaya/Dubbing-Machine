@@ -19,7 +19,7 @@ pub enum VoiceSource {
     Manual,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VoiceMatch {
     pub voice: String,
     pub suggested_voice: String,
@@ -91,7 +91,7 @@ pub fn assign(
         }
     }
 
-    order
+    let mut matches: BTreeMap<_, _> = order
         .into_iter()
         .map(|speaker| {
             let evidence = &grouped[speaker];
@@ -133,7 +133,42 @@ pub fn assign(
                 },
             )
         })
-        .collect()
+        .collect();
+    for (speaker, target) in &speakers.links {
+        if let Some(casting) = matches.get(target).cloned()
+            && matches.contains_key(speaker)
+            && !speakers.links.contains_key(target)
+        {
+            matches.insert(speaker.clone(), casting);
+        }
+    }
+    matches
+}
+
+/// Link a label to a casting group, or restore its independent casting.
+pub fn link(
+    speakers: &mut Speakers,
+    segments: &[Segment],
+    speaker: &str,
+    target: Option<&str>,
+) -> anyhow::Result<()> {
+    let exists = |name: &str| segments.iter().any(|line| line.speaker == name);
+    anyhow::ensure!(exists(speaker), "Speaker was not found");
+    if let Some(target) = target {
+        anyhow::ensure!(
+            exists(target) && target != speaker && !speakers.links.contains_key(target),
+            "Choose another independent speaker"
+        );
+        for parent in speakers.links.values_mut() {
+            if parent == speaker {
+                *parent = target.to_owned();
+            }
+        }
+        speakers.links.insert(speaker.to_owned(), target.to_owned());
+    } else {
+        speakers.links.remove(speaker);
+    }
+    Ok(())
 }
 
 fn add_weight<K: Ord>(counts: &mut BTreeMap<K, u64>, key: K, duration: u64) {
@@ -181,6 +216,25 @@ mod tests {
             voice_profile: Some(Masculine),
             voice_hint: Some("Puck".into()),
         }
+    }
+
+    #[test]
+    fn linked_chunks_follow_casting_and_unlink_independently() {
+        let lines = [
+            segment(1, "chunk-1:A"),
+            segment(2, "chunk-2:B"),
+            segment(3, "chunk-3:C"),
+        ];
+        let mut speakers: Speakers =
+            serde_json::from_str(r#"{"voices":{"chunk-1:A":"Orus","chunk-2:B":"Kore"}}"#).unwrap();
+        super::link(&mut speakers, &lines, "chunk-3:C", Some("chunk-2:B")).unwrap();
+        super::link(&mut speakers, &lines, "chunk-2:B", Some("chunk-1:A")).unwrap();
+        assert!(super::link(&mut speakers, &lines, "chunk-1:A", Some("chunk-3:C")).is_err());
+        speakers.voices.insert("chunk-1:A".into(), "Puck".into());
+        let casting = assign(&lines, &speakers, "Leda");
+        assert!(casting.values().all(|cast| cast.voice == "Puck"));
+        super::link(&mut speakers, &lines, "chunk-2:B", None).unwrap();
+        assert_eq!(assign(&lines, &speakers, "Leda")["chunk-2:B"].voice, "Kore");
     }
 
     #[test]

@@ -77,3 +77,33 @@
 [data-appearance="dark"] .bandit-ready { color: #a0e5bb; }
 [data-appearance="dark"] :is(.error, .soundtrack-error, .danger-outline:hover) { background: var(--dark-error); color: var(--dark-error-ink); border-color: var(--dark-error-line); }
 [data-appearance="dark"] .danger-outline { color: var(--dark-error-ink); border-color: var(--dark-error-line); }
+
+[data-appearance="dark"] .monitor { border-color: var(--line); }
+[data-appearance="dark"] .step-marker { background: var(--dark-raised); }
+[data-appearance="dark"] .pipeline-step.is-done .step-marker { background: #233b31; border-color: #3f6b55; color: #a0e5bb; }
+[data-appearance="dark"] .pipeline-step.is-active .step-marker { background: var(--dark-accent); border-color: var(--dark-accent-line); color: var(--gold-ink); }
+[data-appearance="dark"] .pipeline-step.is-error .step-marker { background: var(--dark-error); border-color: var(--dark-error-line); color: var(--dark-error-ink); }
+[data-appearance="dark"] .pipeline-step.is-done .step-state { color: #a0e5bb; }
+[data-appearance="dark"] .pipeline-step.is-active .step-state { color: var(--gold-ink); }
+[data-appearance="dark"] :is(.pipeline-step.is-error .step-state, .step-error) { color: var(--dark-error-ink); }
+[data-appearance="dark"] .step-detail { color: #d9dce4; }
+[data-appearance="dark"] .step-bar { background: var(--soft); }
+[data-appearance="dark"] .step-bar i { background: var(--gold); }
+[data-appearance="dark"] .heading-status { background: var(--dark-accent); color: var(--gold-ink); border-color: var(--dark-accent-line); }
+[data-appearance="dark"] .line-row.is-current { background: #2c2a24; box-shadow: inset 3px 0 0 var(--gold); }
+
+[data-appearance="dark"] :is(.panel, .timeline) { background: var(--dark-panel); border-color: var(--line); }
+[data-appearance="dark"] :is(.timeline-corner, .ruler) { background: #1b1e25; border-color: var(--line); }
+[data-appearance="dark"] :is(.track-heads, .panel-title) { border-color: var(--line); }
+[data-appearance="dark"] :is(.track-head + .track-head, .lane + .lane) { border-color: #2a2e37; }
+[data-appearance="dark"] :is(.track-head, .timeline-corner) { color: #d9dce4; }
+[data-appearance="dark"] .track-head.is-active { background: #2a2620; }
+[data-appearance="dark"] .track-solo[aria-pressed="true"] { background: var(--dark-accent); color: var(--gold-ink); }
+[data-appearance="dark"] .ruler span { border-color: #474d5a; color: var(--muted); }
+[data-appearance="dark"] .line-clip { background: color-mix(in srgb, var(--speaker) 28%, #20232b); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--speaker) 60%, #20232b); color: #eef0f5; }
+[data-appearance="dark"] :is(.line-clip:hover, .line-clip.is-current) { background: color-mix(in srgb, var(--speaker) 50%, #20232b); }
+[data-appearance="dark"] .dub-clip { background: #4a3a19; box-shadow: inset 0 0 0 1px #8a6a2a; color: #ffdf9e; }
+[data-appearance="dark"] :is(.dub-clip:hover, .dub-clip.is-playing) { background: #6b5220; }
+[data-appearance="dark"] .layer-clip.vocals { background-color: #352c4f; box-shadow: inset 0 0 0 1px #5d4c8c; color: #d6c8ff; }
+[data-appearance="dark"] .layer-clip.background { background-color: #213a2f; box-shadow: inset 0 0 0 1px #3f6b55; color: #a8e6c4; }
+[data-appearance="dark"] .inspector .cost-panel.workspace-card { background: none; }

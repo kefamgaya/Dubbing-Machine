@@ -65,13 +65,17 @@ During transcription, AI suggests a Gemini voice for each detected speaker using
 | Translation | Gemini 4 Neon | OpenRouter |
 | Speech generation | Gemini 3.8 Flash TTS | Gemini |
 
-Choose Gemini or OpenRouter and a model independently for transcription, translation, and speech generation in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. Speaker labels are scoped to each audio chunk, so long recordings may need a manual voice adjustment to keep a recurring speaker consistent.
+Choose Gemini or OpenRouter and a model independently for transcription, translation, and speech generation in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. For a recurring speaker in different audio chunks, choose **Voices → Same speaker as** and select the original speaker. Linked labels follow that speaker’s casting. Choose **Independent speaker** to restore a separate voice.
+
+In **Translation**, edit the wording or the start and end times in seconds. An edited script or a casting change marks affected takes **Voice outdated**. Choose **Regenerate this line** to request a new take for that line. Its play button previews the timing used in the final mix, and **Export speed** shows how much the voice is accelerated to fit. Timing-only edits retain the translation and let you preview the same take in its new slot. Choose **Re-render** when the voices are ready.
 
 When a provider returns HTTP 429, Dubbing Machine shows the retry countdown and retries the current request up to three times. If the quota is exhausted or the provider requests a longer wait, you can resume later or switch providers in the project's **Models** panel. For voice generation, resuming keeps previously saved clips and sends only the remaining lines to the new provider.
 
 ### Costs and local storage
 
 The editor shows total API cost in USD and a per-stage breakdown. OpenRouter supplies its reported charges. Gemini estimates use token usage and model rates. Seed Audio estimates use the output duration returned by BytePlus at $0.05 per minute of each returned track, roughly $0.10 per source minute for two full-length tracks. When pricing is missing, the app shows the known subtotal and counts unpriced requests. An interrupted request may still be billed by the provider. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing) · [OpenRouter usage accounting](https://openrouter.ai/docs/guides/guides/usage-accounting) · [BytePlus pricing](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing?lang=en)
+
+The editor shows free space on the project drive and estimates the additional space for separation and export. The engine checks space before starting these jobs and accounts for saved audio layers. Estimates cover project media and scratch files. Model and runtime installation sizes are separate. Compatible H.264 video is copied into the final MP4 with the new audio to preserve picture quality and shorten export time.
 
 Projects are portable folders in **Documents/Dubbing Machine** by default. They contain the source video, JSON metadata, generated audio, SRT files, and exports. The app uses no database or account system. Cloud AI requests send the input needed for each stage directly to the selected provider. Editing, timeline alignment, and rendering run locally. Interrupted jobs resume from saved checkpoints. Keep the entire project folder, including `.work`, when moving it.
 

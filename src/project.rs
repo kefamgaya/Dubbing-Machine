@@ -49,6 +49,8 @@ pub struct TranslatedSegment {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Speakers {
     pub voices: BTreeMap<String, String>,
+    #[serde(default)]
+    pub links: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -59,6 +61,9 @@ pub struct Progress {
     pub last_error: Option<String>,
     #[serde(default)]
     pub rate_limit: Option<crate::rate_limit::Wait>,
+    /// A short description of the work in progress, such as a model download.
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +153,9 @@ pub async fn import_with_metadata(
     let duration_ms = media::video_duration(tools, &copied_source).await?;
     for directory in ["audio/generated", "subtitles", "exports", ".work"] {
         fs::create_dir_all(path.join(directory))?;
+    }
+    if !media::has_audio(tools, &copied_source).await? {
+        storage::atomic_write(&path.join("audio/no-source-audio"), |_| Ok(()))?;
     }
     storage::save(
         &path.join("project.json"),

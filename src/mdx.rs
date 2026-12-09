@@ -1,11 +1,9 @@
 use crate::{
-    media::SAMPLE_RATE,
     providers::{BanditDevice, SeparationModel},
-    separation::{SetupProgress, install_uv, local_command, run_separator, run_uv},
+    separation::{Layers, SetupProgress, install_uv, local_command, run_separator, run_uv},
     updates,
 };
 use anyhow::{Context, Result, ensure};
-use hound::{SampleFormat, WavReader};
 use reqwest::Url;
 use serde::Serialize;
 use std::{
@@ -16,7 +14,6 @@ use std::{
 
 const WEIGHTS_URL: &str =
     "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models";
-pub(crate) const BACKGROUND: &str = "music-and-effects.wav";
 
 pub(crate) struct Model {
     id: SeparationModel,
@@ -231,21 +228,6 @@ pub async fn install(
     status(device)
 }
 
-pub(crate) fn validate(track: &Path, duration_ms: u64) -> Result<()> {
-    let wav = WavReader::open(track).context("Read the saved MDX-Net soundtrack")?;
-    let spec = wav.spec();
-    let frames = duration_ms.saturating_mul(u64::from(SAMPLE_RATE)) / 1000;
-    ensure!(
-        spec.channels == 2
-            && spec.sample_rate == SAMPLE_RATE
-            && spec.bits_per_sample == 32
-            && spec.sample_format == SampleFormat::Float
-            && u64::from(wav.duration()) == frames,
-        "Saved MDX-Net soundtrack has the wrong format or duration"
-    );
-    Ok(())
-}
-
 pub(crate) struct Separator {
     installation: Installation,
     model: &'static Model,
@@ -301,7 +283,7 @@ impl Separator {
     pub async fn separate(
         &self,
         source: &Path,
-        output: &Path,
+        output: &Layers,
         progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         let _slot = updates::lock_with_timeout(
@@ -314,7 +296,7 @@ impl Separator {
         command
             .args(["-I", "-c", include_str!("mdx_runner.py")])
             .arg(source)
-            .arg(output)
+            .args(output.paths())
             .arg(self.installation.weights(model))
             .arg(model.digest)
             .arg(device_name(self.installation.device))

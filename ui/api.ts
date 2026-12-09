@@ -10,6 +10,7 @@ export type Stage = 'imported' | 'preparing_soundtrack' | 'separating_soundtrack
 export interface Progress {
   stage: Stage; completed: number; total: number; last_error: string | null;
   rate_limit: { provider: Provider; retry_at_ms: number; attempt: number; max_retries: number } | null;
+  detail?: string | null;
 }
 export interface StageCost { requests: number; reported_usd: number; estimated_usd: number; unknown_requests: number }
 export interface Cost {
@@ -56,6 +57,7 @@ export const mdxModels = {
 } as const;
 export type MdxModel = keyof typeof mdxModels;
 export type SeparationModel = 'bandit' | 'seed_audio' | MdxModel;
+export const separatorName: Record<SeparationModel, string> = { bandit: 'BandIt v2', seed_audio: 'Seed Audio 1.5', ...mdxModels };
 export interface VoiceMatch {
   voice: string;
   suggested_voice: string;
@@ -63,7 +65,14 @@ export interface VoiceMatch {
   source: 'automatic' | 'default' | 'manual';
 }
 export interface Detail {
+  /** Streaming URLs served by the app's loopback media server. */
   summary: Summary; original: string; export: string | null; transcript: Segment[] | null;
+  /** With dialogue_only, vocals hold only the speech the dub replaces (at windows, in ms) and background keeps every other voice. */
+  layers: { vocals: string | null; background: string | null; dialogue_only: boolean; windows: [number, number][] } | null;
+  clips: Record<number, { speed: number | null }>;
+  current_translations: number[];
+  speaker_links: Record<string, string>;
+  space: { available_bytes: number | null; separation_bytes: number; render_bytes: number };
   translations: Record<number, string>; translation_ready: boolean;
   soundtrack: 'automatic' | 'separated' | 'provided' | 'original'; can_render_saved: boolean;
   voices: Record<string, VoiceMatch>; default_voice: string; models: ModelConfig; model_override: boolean;
@@ -103,7 +112,10 @@ export const api = {
   workflow: (id: string, workflow: Mode) => invoke<Detail>('set_workflow', { id, workflow }),
   models: (id: string, models: ModelConfig | null) => invoke<Detail>('set_project_models', { id, models }),
   separator: (id: string, model: SeparationModel) => invoke<Detail>('set_project_separator', { id, model }),
-  line: (id: string, segmentId: number, translated: boolean, text: string) => invoke<Detail>('save_line', { id, segmentId, translated, text }),
+  line: (id: string, segmentId: number, translated: boolean, text: string, startMs: number, endMs: number) => invoke<Detail>('save_line', { id, segmentId, translated, text, startMs, endMs }),
+  regenerateLine: (id: string, segmentId: number) => invoke<Detail>('regenerate_line', { id, segmentId }),
+  previewLine: (id: string, segmentId: number) => invoke<string>('preview_line', { id, segmentId }),
+  linkSpeaker: (id: string, speaker: string, target: string | null) => invoke<Detail>('set_speaker', { id, speaker, link: true, target }),
   voice: (id: string, speaker: string, voice: string | null) => invoke<Detail>('set_speaker', { id, speaker, voice }),
   preferences: () => invoke<Preferences>('get_preferences'),
   appearance: () => invoke<Appearance>('get_appearance'),
@@ -136,9 +148,9 @@ export const api = {
 
 export const title: Record<Stage, string> = {
   imported: 'Ready to dub', extracting: 'Preparing audio', transcribing: 'Transcribing',
-  preparing_soundtrack: 'Preparing audio separation', separating_soundtrack: 'Separating audio layers', soundtrack_ready: 'Audio layers ready',
+  preparing_soundtrack: 'Preparing vocal separation', separating_soundtrack: 'Separating vocals', soundtrack_ready: 'Vocals separated',
   transcript_ready: 'Transcript ready', translating: 'Translating', translation_ready: 'Translation ready',
-  synthesizing: 'Generating voices', preparing_separator: 'Preparing soundtrack tools', separating_audio: 'Separating music and effects', rendering: 'Rendering final video', complete: 'Completed',
+  synthesizing: 'Generating voices', preparing_separator: 'Preparing vocal separation', separating_audio: 'Separating vocals', rendering: 'Rendering final video', complete: 'Completed',
 };
 
 export const asset = (path: string) => convertFileSrc(path);

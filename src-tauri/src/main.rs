@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use dubbing_machine::{
     cost::{self, CostReport},
     mdx, media,
+    media_server::MediaServer,
     pipeline::{self, ManualStage, RunMode, Through},
     project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
     providers::{BanditDevice, CloudInference, Provider, SeparationModel, Settings, Workflow},
@@ -237,11 +238,31 @@ struct Summary {
     cost: CostReport,
 }
 
+/// Streaming URLs for the separated audio layers of the selected separator.
+#[derive(Serialize)]
+struct LayerMedia {
+    vocals: Option<String>,
+    background: Option<String>,
+    /// Whether the layers are limited to the transcribed dialogue: `vocals`
+    /// holds only the speech the dub replaces, and `background` keeps every
+    /// other voice, such as laughter or songs.
+    dialogue_only: bool,
+    /// Where the dub replaces the original voices, in milliseconds.
+    windows: Vec<(u64, u64)>,
+}
+
 #[derive(Serialize)]
 struct Detail {
     summary: Summary,
+    /// Loopback streaming URL of the original video.
     original: String,
+    /// Loopback streaming URL of the dubbed export, once rendered.
     export: Option<String>,
+    layers: Option<LayerMedia>,
+    clips: BTreeMap<u32, pipeline::VoiceTake>,
+    current_translations: Vec<u32>,
+    speaker_links: BTreeMap<String, String>,
+    space: pipeline::ProjectSpace,
     transcript: Option<Vec<Segment>>,
     translations: BTreeMap<u32, String>,
     translation_ready: bool,
@@ -320,18 +341,16 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
             None
         };
     let translated: Translation = storage::load_or_default(&path.join("translation.json"))?;
-    let translation_ready = transcript.as_ref().is_some_and(|segments| {
-        segments.iter().all(|segment| {
-            translated.segments.get(&segment.id).is_some_and(|entry| {
-                !entry.text.trim().is_empty()
-                    && pipeline::translation_source(&project, segment)
-                        .is_ok_and(|source| source == entry.source_fingerprint)
-            })
-        })
-    });
+    let lines = transcript.as_deref().unwrap_or_default();
+    let current_translations: Vec<_> = lines
+        .iter()
+        .filter(|line| pipeline::current_translation(&project, line, &translated).is_some())
+        .map(|line| line.id)
+        .collect();
+    let translation_ready = transcript.is_some() && current_translations.len() == lines.len();
     let speakers: Speakers = storage::load_or_default(&path.join("speakers.json"))?;
     let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
-    let settings = library.settings()?;
+    let mut settings = library.settings()?;
     let model_override = prefs.models.is_some() || prefs.separation_model.is_some();
     let mut models = prefs
         .models
@@ -341,12 +360,36 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
         .or(models.separation_model)
         .unwrap_or(settings.separation_model);
     models.separation_model = Some(separation_model);
+    models.clone().apply(&mut settings)?;
     let casting = voice::assign(
         transcript.as_deref().unwrap_or_default(),
         &speakers,
         &settings.default_voice,
     );
     let summary = summary(app, library, path, &project)?;
+    let server = app.state::<MediaServer>();
+    let dialogue = transcript
+        .as_deref()
+        .and_then(|lines| pipeline::dialogue_layers(path, separation_model, lines));
+    let layers = match dialogue {
+        Some(dialogue) => Some(LayerMedia {
+            vocals: server.url(&dialogue.speech),
+            background: server.url(&dialogue.bed),
+            dialogue_only: true,
+            windows: dialogue.windows,
+        }),
+        None => pipeline::saved_layers(path, separation_model).map(|saved| LayerMedia {
+            vocals: saved.vocals.and_then(|track| server.url(&track)),
+            background: match saved.background.as_slice() {
+                [track] => server.url(track),
+                _ => None,
+            },
+            dialogue_only: false,
+            windows: Vec::new(),
+        }),
+    };
+    let clips = pipeline::voice_takes(path, &project, lines, &translated, &casting, &settings)?;
+    let space = pipeline::project_space(path, &project, separation_model, transcript.as_deref())?;
     let soundtrack = if path.join("audio/background.wav").is_file() {
         SoundtrackSource::Provided
     } else if transcript.as_ref().is_some_and(Vec::is_empty)
@@ -359,21 +402,25 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
         SoundtrackSource::Automatic
     };
     let can_render_saved = translation_ready
-        && matches!(
-            summary.progress.stage,
-            Stage::PreparingSeparator | Stage::SeparatingAudio | Stage::Rendering | Stage::Complete
-        )
-        && transcript.as_ref().is_some_and(|lines| {
-            lines.iter().all(|line| {
-                path.join(format!("audio/generated/segment_{:03}.wav", line.id))
-                    .is_file()
-            })
+        && lines.iter().all(|line| {
+            clips
+                .get(&line.id)
+                .is_some_and(pipeline::VoiceTake::current)
         });
+    let export = (can_render_saved && summary.progress.stage == Stage::Complete)
+        .then(|| server.url(&path.join("exports/dubbed.mp4")))
+        .flatten();
     Ok(Detail {
         summary,
-        original: file_asset(app, &path.join(&project.original))?
+        original: server
+            .url(&path.join(&project.original))
             .context("Original video file is missing")?,
-        export: file_asset(app, &path.join("exports/dubbed.mp4"))?,
+        export,
+        current_translations,
+        speaker_links: speakers.links,
+        space,
+        layers,
+        clips,
         transcript,
         translation_ready,
         soundtrack,
@@ -525,14 +572,7 @@ async fn process_project(
     .await)
 }
 
-async fn process_path(
-    library: &Library,
-    path: &Path,
-    action: Action,
-    refresh: bool,
-    ready_tools: Option<&dubbing_machine::tools::MediaTools>,
-) -> Result<()> {
-    let manager = ToolManager::new(&library.data);
+fn project_settings(library: &Library, path: &Path) -> Result<Settings> {
     let mut settings = library.settings()?;
     let prefs: ProjectPreferences = storage::load_or_default(&path.join("desktop.json"))?;
     if let Some(models) = prefs.models {
@@ -541,6 +581,18 @@ async fn process_path(
     if let Some(model) = prefs.separation_model {
         settings.separation_model = model;
     }
+    Ok(settings)
+}
+
+async fn process_path(
+    library: &Library,
+    path: &Path,
+    action: Action,
+    refresh: bool,
+    ready_tools: Option<&dubbing_machine::tools::MediaTools>,
+) -> Result<()> {
+    let manager = ToolManager::new(&library.data);
+    let settings = project_settings(library, path)?;
     if matches!(action, Action::Render) {
         let tools = manager.resolve(false).await?;
         pipeline::render_with_settings(path, &tools, &settings).await?;
@@ -633,54 +685,56 @@ fn save_line(
     segment_id: u32,
     translated: bool,
     text: String,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
 ) -> Ipc<Detail> {
     ipc((|| {
         let path = library.project(&id)?;
-        let _lock = project::lock(&path)?;
-        let text = text.trim();
-        ensure!(!text.is_empty(), "Dialogue cannot be empty");
-        let record = project::open(&path)?;
-        let transcript = path.join("transcript.json");
-        let mut segments: Vec<Segment> = storage::load(&transcript)?;
-        let segment = segments
-            .iter_mut()
-            .find(|segment| segment.id == segment_id)
-            .context("Dialogue line was not found")?;
-        let stage = if translated {
-            let translation = path.join("translation.json");
-            let mut values: Translation = storage::load(&translation)?;
-            let entry = values
-                .segments
-                .get_mut(&segment_id)
-                .context("Translate this dialogue first")?;
-            ensure!(
-                entry.source_fingerprint == pipeline::translation_source(&record, segment)?,
-                "Translate the updated transcript before editing this line"
-            );
-            entry.text = text.to_owned();
-            storage::save(&translation, &values)?;
-            Stage::TranslationReady
-        } else {
-            segment.text = text.to_owned();
-            project::validate_transcript(&mut segments, record.duration_ms)?;
-            storage::save(&transcript, &segments)?;
-            media::subtitles(&path.join("subtitles/original.srt"), &segments, |segment| {
-                &segment.text
-            })?;
-            Stage::TranscriptReady
-        };
-        storage::save(
-            &path.join("progress.json"),
-            &Progress {
-                stage,
-                completed: segments.len(),
-                total: segments.len(),
-                last_error: None,
-                rate_limit: None,
-            },
-        )?;
+        ensure!(
+            start_ms.is_some() == end_ms.is_some(),
+            "Supply both line times"
+        );
+        pipeline::edit_line(&path, segment_id, translated, &text, start_ms.zip(end_ms))?;
         detail(&app, &library, &path)
     })())
+}
+
+#[tauri::command]
+async fn regenerate_line(
+    app: AppHandle,
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    id: String,
+    segment_id: u32,
+) -> Ipc<Detail> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let path = library.project(&id)?;
+        let settings = project_settings(&library, &path)?;
+        let provider = CloudInference::new(&settings, false)?.with_retry_progress(&path);
+        pipeline::regenerate_line(&path, segment_id, &settings, &provider).await?;
+        detail(&app, &library, &path)
+    }
+    .await)
+}
+
+#[tauri::command]
+async fn preview_line(
+    library: State<'_, Library>,
+    server: State<'_, MediaServer>,
+    updates: State<'_, AppUpdates>,
+    id: String,
+    segment_id: u32,
+) -> Ipc<String> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let path = library.project(&id)?;
+        let settings = project_settings(&library, &path)?;
+        let tools = ToolManager::new(&library.data).resolve(true).await?;
+        let aligned = pipeline::line_preview(&path, segment_id, &settings, &tools).await?;
+        server.url(&aligned).context("Voice preview is unavailable")
+    }
+    .await)
 }
 
 #[tauri::command]
@@ -690,6 +744,8 @@ fn set_speaker(
     id: String,
     speaker: String,
     voice: Option<String>,
+    link: Option<bool>,
+    target: Option<String>,
 ) -> Ipc<Detail> {
     ipc((|| {
         let path = library.project(&id)?;
@@ -701,19 +757,26 @@ fn set_speaker(
         );
         let voices = path.join("speakers.json");
         let mut settings: Speakers = storage::load_or_default(&voices)?;
-        match voice.as_deref().map(str::trim) {
-            Some(selected) => {
-                ensure!(
-                    !selected.is_empty() && selected.len() <= 100,
-                    "Choose a voice"
-                );
-                settings.voices.insert(speaker, selected.to_owned());
-            }
-            None => {
-                settings.voices.remove(&speaker);
+        if link.unwrap_or(false) {
+            voice::link(&mut settings, &segments, &speaker, target.as_deref())?;
+        } else {
+            ensure!(
+                !settings.links.contains_key(&speaker),
+                "Change the linked speaker’s casting or unlink this label first"
+            );
+            match voice.as_deref().map(str::trim) {
+                Some(selected) => {
+                    ensure!(
+                        !selected.is_empty() && selected.len() <= 100,
+                        "Choose a voice"
+                    );
+                    settings.voices.insert(speaker, selected.to_owned());
+                }
+                None => {
+                    settings.voices.remove(&speaker);
+                }
             }
         }
-        storage::save(&voices, &settings)?;
         let current = detail(&app, &library, &path)?;
         storage::save(
             &path.join("progress.json"),
@@ -727,8 +790,10 @@ fn set_speaker(
                 total: segments.len(),
                 last_error: None,
                 rate_limit: None,
+                detail: None,
             },
         )?;
+        storage::save(&voices, &settings)?;
         detail(&app, &library, &path)
     })())
 }
@@ -969,8 +1034,8 @@ fn preview_source(library: &Library, id: &str, dubbed: bool) -> Result<PathBuf> 
 
 #[tauri::command]
 async fn prepare_video_preview(
-    app: AppHandle,
     library: State<'_, Library>,
+    server: State<'_, MediaServer>,
     updates: State<'_, AppUpdates>,
     id: String,
     dubbed: bool,
@@ -1008,13 +1073,14 @@ async fn prepare_video_preview(
             media::make_preview(&tools, &source, &generated).await?;
             fs::rename(generated, &proxy)?;
         }
-        file_asset(&app, &proxy)?.context("Preview could not be prepared")
+        server.url(&proxy).context("Preview could not be prepared")
     }
     .await)
 }
 
 #[tauri::command]
 async fn export_copy(
+    app: AppHandle,
     library: State<'_, Library>,
     updates: State<'_, AppUpdates>,
     id: String,
@@ -1025,6 +1091,12 @@ async fn export_copy(
     tauri::async_runtime::spawn_blocking(move || {
         ipc((|| {
             let _project = project::lock(&folder)?;
+            ensure!(
+                detail(&app, &app.state::<Library>(), &folder)?
+                    .export
+                    .is_some(),
+                "Render the current dialogue before exporting"
+            );
             let path = PathBuf::from(destination);
             ensure!(
                 path.is_absolute()
@@ -1072,6 +1144,7 @@ fn main() {
         .manage(system_usage::UsageMonitor::default())
         .setup(|app| {
             app.manage(Library::new()?);
+            app.manage(MediaServer::start()?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1095,6 +1168,8 @@ fn main() {
             set_project_models,
             set_project_separator,
             save_line,
+            regenerate_line,
+            preview_line,
             set_speaker,
             get_preferences,
             save_preferences,

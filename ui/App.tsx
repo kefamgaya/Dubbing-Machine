@@ -1,27 +1,31 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import {
-  ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Captions, Check, ChevronDown, Clapperboard,
-  Copy, Crown, ExternalLink, Folder, FolderOpen, FolderPlus, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
-  Moon, MoreHorizontal, Play, Plus, Search, Settings2, Square, Sun, Trash2, Upload, Video, X, Zap,
+  ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Captions, Check, Clapperboard,
+  Copy, Crown, Folder, FolderOpen, FolderPlus, House, Layers, Languages, ListOrdered, LoaderCircle, Mic, Minus,
+  Moon, MoreHorizontal, Pause, Play, Plus, Search, Settings2, Square, Sun, Trash2, Upload, Video, Volume2, X, Zap,
 } from 'lucide-react';
 import { ModelFields, recommendedModels, SeparatorPicker } from './Models';
 import { BanditSettings, useBanditSetup } from './BanditSettings';
 import { MdxSettings } from './MdxSettings';
 import { BatchDubbing, useBatchDubbing } from './BatchDubbing';
 import { SystemUsage } from './SystemUsage';
-import { api, asset, duration, providerName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type MdxModel, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
+import { Monitor, type MonitorController, type MonitorRequest, type Source } from './Monitor';
+import { Timeline, createClock } from './Timeline';
+import { PipelineSteps } from './Pipeline';
+import { LineEditor, DriveSpace } from './LineEditor';
+import { api, asset, duration, providerName, separatorName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type MdxModel, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
 type Page = 'Home' | 'Projects' | 'Voices' | 'Presets' | 'Settings';
 const nav = [{ name: 'Home', icon: House }, { name: 'Projects', icon: Folder }, { name: 'Voices', icon: Mic }, { name: 'Presets', icon: Layers }, { name: 'Settings', icon: Settings2 }] as const;
 const guide = [
-  { icon: Layers, title: 'Separate Audio', description: 'Keep music and effects for the final mix' },
-  { icon: AudioLines, title: 'Transcribe', description: 'Convert speech to text with speaker detection' },
+  { icon: Layers, title: 'Separate Vocals', description: 'Split the voices from the music and effects' },
+  { icon: AudioLines, title: 'Transcribe', description: 'Convert the original speech to timed text' },
   { icon: Languages, title: 'Translate', description: 'Turn the transcript into natural Swahili' },
   { icon: Mic, title: 'Generate Voices', description: 'Create realistic Swahili voices (multi-speaker)' },
   { icon: Clapperboard, title: 'Export', description: 'Get your dubbed video' },
@@ -95,7 +99,7 @@ function Home({ choose, projects, go, all, more, dragging, jobs }: {
     <section className="hero">
       <div className="hero-copy">
         <h1>Turn Any Video into<br/>Swahili Dubbing</h1>
-        <p>Separate Audio <span>·</span> Transcribe <span>·</span> Translate <span>·</span> Dub <span>·</span> Export</p>
+        <p>Separate Vocals <span>·</span> Transcribe <span>·</span> Translate <span>·</span> Dub <span>·</span> Export</p>
       </div>
       <div className="hero-art" aria-hidden="true">
         <div className="clapper"><div/><span><Play size={40} fill="currentColor" strokeWidth={1}/></span></div>
@@ -275,64 +279,6 @@ function CostPanel({ item }: { item: Summary }) {
   </section>;
 }
 
-function VideoPreview({ detail, seek }: { detail: Detail; seek: number | null }) {
-  const [kind, setKind] = useState<'original' | 'dubbed'>('original');
-  const selected = kind === 'dubbed' && detail.export ? 'dubbed' : 'original';
-  const path = selected === 'dubbed' && detail.export ? detail.export : detail.original;
-  const previewVersion = selected === 'dubbed' && detail.summary.progress.stage === 'complete' ? detail.summary.updated_at : 0;
-  const [openError, setOpenError] = useState('');
-  return <div className="preview">
-    <div className="preview-toolbar"><span><Video size={17}/> Preview</span><div>
-      <button aria-pressed={selected === 'original'} onClick={() => setKind('original')}>Original</button>
-      <button disabled={!detail.export} aria-pressed={selected === 'dubbed'} onClick={() => setKind('dubbed')}>Dubbed</button>
-      <button aria-label={`Open ${selected} video in system player`} title="Open in system player" onClick={() => {
-        setOpenError('');
-        void api.openVideo(detail.summary.id, selected === 'dubbed').catch(error => setOpenError(String(error)));
-      }}><ExternalLink size={16}/></button>
-    </div></div>
-    {openError && <p className="error" role="alert">{openError}</p>}
-    <div className="video-stage">
-      <VideoPlayer key={`${path}:${previewVersion}`} path={path} version={previewVersion} seek={seek}
-        poster={detail.summary.thumbnail} project={detail.summary.id} dubbed={selected === 'dubbed'}/>
-    </div>
-  </div>;
-}
-
-function VideoPlayer({ path, version, seek, poster, project, dubbed }: {
-  path: string; version: number; seek: number | null; poster: string | null; project: string; dubbed: boolean;
-}) {
-  const [proxy, setProxy] = useState<string>();
-  const [preparing, setPreparing] = useState(false);
-  const [failure, setFailure] = useState('');
-  const media = useRef<HTMLVideoElement>(null);
-  const attempted = useRef(false);
-  useEffect(() => {
-    if (seek !== null && media.current && media.current.readyState > 0) media.current.currentTime = seek / 1000;
-  }, [seek]);
-  async function onPlaybackError() {
-    if (proxy) {
-      setFailure('This video couldn’t play here. Open it in your system player.');
-    } else if (!attempted.current) {
-      attempted.current = true;
-      setPreparing(true);
-      try {
-        setProxy(await api.preparePreview(project, dubbed));
-      } catch {
-        setFailure('A compatible preview couldn’t be prepared. Open the video in your system player.');
-      } finally {
-        setPreparing(false);
-      }
-    }
-  }
-  if (preparing || failure) return <div className="preview-fallback" role="status">
-    {preparing ? <LoaderCircle className="spin" size={28}/> : <Video size={28}/>}
-    <p>{failure || 'Preparing a compatible preview of this video…'}</p>
-  </div>;
-  return <video ref={media} controls playsInline preload="metadata" src={`${asset(proxy ?? path)}?v=${version}`}
-    poster={poster ? asset(poster) : undefined} onError={() => void onPlaybackError()}
-    onLoadedMetadata={event => { if (seek !== null) event.currentTarget.currentTime = seek / 1000; }}/>;
-}
-
 function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: () => void; saveModels: (models: ModelConfig | null) => Promise<Detail> }) {
   const [draft, setDraft] = useState(detail.models);
   const [pending, setPending] = useState(false);
@@ -355,130 +301,223 @@ function ProjectModels({ detail, close, saveModels }: { detail: Detail; close: (
 }
 
 const soundtrackCopy: Record<Detail['soundtrack'], string> = {
-  automatic: 'Separate the audio on this device to keep the music and effects in the dub.',
-  separated: 'Music and effects are saved and ready to reuse.',
-  provided: 'Your music and effects track will be used.',
-  original: 'The original audio is kept when there’s no dialogue.',
+  automatic: 'Splits the original voices from the music and effects on this device.',
+  separated: 'Voices are split from the music and effects. After transcription, only speech in dialogue lines is replaced.',
+  provided: 'Your music-and-effects track plays under the new voices.',
+  original: 'No dialogue was found, so the original audio is kept.',
 };
 
-function Workspace({ detail, busy, back, run, setMode, update, reveal, exportVideo, openSoundtrackSettings, openKeys }: {
+function Workspace({ detail, busy, back, run, regenerate, setMode, update, reveal, exportVideo, openSoundtrackSettings, openKeys }: {
   detail: Detail; busy?: Action; back: () => void; run: (action: Action, refresh: boolean) => void; setMode: (mode: Mode) => void;
   update: (action: Promise<Detail>) => Promise<void>; reveal: () => void; exportVideo: () => void;
+  regenerate: (id: number) => void;
   openSoundtrackSettings: () => void;
   openKeys: () => void;
 }) {
   const [tab, setTab] = useState<'Transcript' | 'Translation' | 'Voices'>('Transcript');
   const [editing, setEditing] = useState<number>();
-  const [text, setText] = useState('');
-  const [seek, setSeek] = useState<number | null>(null);
+  const [clipError, setClipError] = useState('');
+  const previewToken = useRef(0);
+  const [source, setSource] = useState<Source>('original');
+  const [request, setRequest] = useState<MonitorRequest | null>(null);
+  const [currentLine, setCurrentLine] = useState<number>();
+  const [playingClip, setPlayingClip] = useState<number>();
+  const [monitorPlaying, setMonitorPlaying] = useState(false);
+  const lastMs = useRef(0);
+  const clock = useMemo(createClock, []);
+  const controller = useRef<MonitorController | null>(null);
   const [models, setModels] = useState(false);
   const [refresh, setRefresh] = useState(false);
   const [savingSeparator, setSavingSeparator] = useState(false);
-  const { summary, transcript, translations, translation_ready } = detail;
+  const nonce = useRef(0);
+  const clip = useRef<HTMLAudioElement | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const { summary, transcript, translations } = detail;
   const { progress } = summary;
-  const firstSoundtrackStage = progress.stage === 'preparing_soundtrack' || progress.stage === 'separating_soundtrack';
-  const soundtrackStage = firstSoundtrackStage || progress.stage === 'preparing_separator' || progress.stage === 'separating_audio';
-  const audioReady = detail.soundtrack !== 'automatic';
+  const soundtrackStage = ['preparing_soundtrack', 'separating_soundtrack', 'preparing_separator', 'separating_audio'].includes(progress.stage);
   const usesSeedAudio = detail.models.separation_model === 'seed_audio';
   const usesBandit = detail.models.separation_model === 'bandit';
   const workflowLocked = !!busy || savingSeparator;
-  const soundtrackError = !busy && soundtrackStage && progress.last_error;
-  const seedCopyrightFlag = usesSeedAudio && soundtrackError
+  const soundtrackError = !busy && soundtrackStage ? progress.last_error : null;
+  const seedCopyrightFlag = usesSeedAudio && !!soundtrackError
     && soundtrackError.includes('[OutputAudioSensitiveContentDetected.PolicyViolation]');
-  const percent = Math.round(progress.total ? progress.completed * 100 / progress.total : 0);
-  const wait = busy ? progress.rate_limit : null;
-  const retrySeconds = wait ? Math.max(0, Math.ceil((wait.retry_at_ms - Date.now()) / 1000)) : 0;
+  const manual = summary.workflow === 'manual';
+  const retry: Action = soundtrackError && detail.can_render_saved ? 'render' : manual
+    ? ({ preparing_soundtrack: 'separate', separating_soundtrack: 'separate', extracting: 'transcribe', transcribing: 'transcribe',
+      translating: 'translate', synthesizing: 'dub', rendering: 'dub', preparing_separator: 'dub', separating_audio: 'dub' } as Partial<Record<string, Action>>)[progress.stage] ?? 'automatic'
+    : 'automatic';
+  const percent = progress.total ? Math.round(progress.completed * 100 / progress.total) : null;
   const speakers = Array.from(new Set(transcript?.map(line => line.speaker)));
+  const currentTranslations = useMemo(() => new Set(detail.current_translations), [detail.current_translations]);
+  const separator = separatorName[detail.models.separation_model];
+
+  const command = (value: Omit<MonitorRequest, 'nonce'>) => setRequest({ ...value, nonce: ++nonce.current });
+  function listen(layer: Source) {
+    stopClip();
+    if (source === layer && monitorPlaying) { command({ pause: true }); return; }
+    setSource(layer);
+    command({ play: true });
+  }
+  function stopClip() {
+    previewToken.current++;
+    clip.current?.pause();
+    setPlayingClip(undefined);
+  }
+  async function playClip(id: number) {
+    if (playingClip === id) { stopClip(); return; }
+    if (detail.clips[id]?.speed == null || busy) return;
+    stopClip();
+    setClipError('');
+    const token = previewToken.current;
+    command({ pause: true });
+    setPlayingClip(id);
+    try {
+      const url = await api.previewLine(summary.id, id);
+      if (previewToken.current !== token) return;
+      const audio = new Audio(url);
+      clip.current = audio;
+      audio.onended = () => { if (previewToken.current === token) setPlayingClip(undefined); };
+      await audio.play();
+    } catch (error) {
+      if (previewToken.current === token) { setClipError(String(error)); setPlayingClip(undefined); }
+    }
+  }
+  useEffect(() => () => { previewToken.current++; clip.current?.pause(); }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => onTime(lastMs.current), [transcript]);
+  function seekTo(ms: number) {
+    if (controller.current) controller.current.seek(ms);
+    else command({ ms });
+  }
+  function onTime(ms: number) {
+    lastMs.current = ms;
+    clock.set(ms);
+    const line = transcript?.find(entry => ms >= entry.start_ms && ms < entry.end_ms)?.id;
+    setCurrentLine(previous => previous === line ? previous : line);
+  }
+  useEffect(() => {
+    const container = list.current;
+    const row = currentLine === undefined || editing !== undefined ? null : container?.querySelector<HTMLElement>(`[data-line="${currentLine}"]`);
+    if (!container || !row) return;
+    if (row.offsetTop < container.scrollTop || row.offsetTop + row.offsetHeight > container.scrollTop + container.clientHeight) {
+      container.scrollTo({ top: Math.max(0, row.offsetTop - 12), behavior: 'smooth' });
+    }
+  }, [currentLine, editing]);
   async function chooseSeparator(model: SeparationModel) {
     setSavingSeparator(true);
     try { await update(api.separator(summary.id, model)); } finally { setSavingSeparator(false); }
   }
-  return <main className="workspace">
-    <button className="text-button back" onClick={back}><ArrowLeft size={17}/> Projects</button>
-    <div className="workspace-heading"><div><h1>{summary.name}</h1><p>{summary.source_language === 'auto' ? 'Auto-detect' : summary.source_language} <ArrowRight size={14}/> {summary.target_language} <span>·</span> {duration(summary.duration_ms)}</p></div>
-      <div className="heading-actions"><button className="button secondary" onClick={reveal}><FolderOpen size={17}/> Folder</button>
-      <button className="button primary" onClick={exportVideo} disabled={!detail.export || !!busy || progress.stage !== "complete"}><ArrowDownToLine size={18}/> Export MP4</button></div></div>
-    <div className="editor-grid">
-      <div className="editor-main">
-        <VideoPreview detail={detail} seek={seek}/>
-        <section className="workspace-card dialogue">
-          <div className="editor-tabs">{(['Transcript', 'Translation', 'Voices'] as const).map(name => <button key={name} aria-pressed={tab === name} onClick={() => { setTab(name); setEditing(undefined); }}>{name === 'Voices' ? <Mic size={16}/> : name === 'Transcript' ? <Captions size={17}/> : <Languages size={17}/>} {name}</button>)}</div>
-          {tab === 'Voices' ? <div className="dialogue-body">{speakers.length ? <>
-            <p className="casting-note">Dubbing Machine matches a voice to each speaker during transcription. You can override any match.</p>
-            {speakers.map(speaker => {
-              const match = detail.voices[speaker];
-              const selected = match?.voice ?? detail.default_voice;
-              const profile = match?.profile === 'masculine' ? 'Masculine voice' : match?.profile === 'feminine' ? 'Feminine voice' : 'Voice profile unclear';
-              return <label className="voice-row" key={speaker}>
-                <span className="speaker-preview"><Mic size={18}/><span><strong>{speaker}</strong><small>{profile} · {match?.source === 'manual' ? 'Manual override' : match?.source === 'automatic' ? 'AI matched' : 'Default voice'}</small></span></span>
-                <select aria-label={`Voice for ${speaker}`} disabled={!!busy} value={match?.source === 'manual' ? selected : ''} onChange={event => update(api.voice(summary.id, speaker, event.target.value || null))}>
-                  <option value="">{match?.source === 'manual' ? 'Use automatic match' : `Auto · ${selected}`}</option>
-                  {Array.from(new Set([...voices, selected])).map(voice => <option key={voice} value={voice}>{voice}</option>)}
-                </select>
-              </label>;
-            })}
-          </> : <p className="empty-panel">Transcribe the video to match voices to its speakers.</p>}</div> :
-            <div className="dialogue-body">
-              {!transcript?.length && <p className="empty-panel">{transcript ? 'No dialogue was found in this video.' : 'Transcribe the video to review timed dialogue here.'}</p>}
-              {transcript?.map(line => {
-                const translated = tab === 'Translation';
-                const value = translated ? translations[line.id] : line.text;
-                return <div className="line-row" key={line.id}>
-                  <button className="time-button" title="Seek to dialogue" onClick={() => setSeek(line.start_ms)}>{duration(line.start_ms)}</button>
-                  <div><small>{line.speaker}</small>
-                  {editing === line.id ? <div className="line-edit"><textarea value={text} onChange={e => setText(e.target.value)} autoFocus/>
-                    <button className="button primary" disabled={!text.trim()} onClick={() => { update(api.line(summary.id, line.id, translated, text)); setEditing(undefined); }}>Save</button>
-                    <button className="button secondary" onClick={() => setEditing(undefined)}>Cancel</button></div> : <p>{value || 'Translation pending'}</p>}</div>
-                  {value && editing !== line.id && <button className="text-button" disabled={!!busy} onClick={() => { setText(value); setEditing(line.id); }}>Edit</button>}
-                </div>;
-              })}
-            </div>}
-        </section>
+  const refreshable = (action: Action) => action === 'automatic' || action === 'transcribe' || action === 'translate';
+
+  return <main className="workspace editor">
+    <header className="editor-header">
+      <button className="text-button back" onClick={back}><ArrowLeft size={16}/> Projects</button>
+      <div className="editor-title">
+        <h1 title={summary.name}>{summary.name}</h1>
+        <p>{summary.source_language === 'auto' ? 'Auto-detect' : summary.source_language} <ArrowRight size={12}/> {summary.target_language} <span>·</span> {duration(summary.duration_ms)}</p>
       </div>
-      <aside className="workspace-side">
-        <section className="workspace-card workflow">
-          <div className="card-title"><h2>Dubbing Workflow</h2><button className="text-button model-link" disabled={workflowLocked} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
+      {busy && <span className="heading-status" role="status"><LoaderCircle className="spin" size={13}/> {title[progress.stage]}{percent !== null ? ` · ${percent}%` : ''}</span>}
+      <div className="heading-actions">
+        <button className="button secondary" onClick={reveal}><FolderOpen size={16}/> Folder</button>
+        <button className="button primary" onClick={exportVideo} disabled={!detail.export || !!busy || progress.stage !== 'complete'}><ArrowDownToLine size={16}/> Export MP4</button>
+      </div>
+    </header>
+    <div className="editor-panels">
+      <section className="panel dialogue" aria-label="Dialogue">
+        <div className="editor-tabs">{(['Transcript', 'Translation', 'Voices'] as const).map(name => <button key={name} aria-pressed={tab === name} onClick={() => { setTab(name); setEditing(undefined); }}>{name === 'Voices' ? <Mic size={15}/> : name === 'Transcript' ? <Captions size={15}/> : <Languages size={15}/>} {name}</button>)}</div>
+        {tab === 'Voices' ? <div className="dialogue-body">{speakers.length ? <>
+          <p className="casting-note">Dubbing Machine matches a voice to each speaker during transcription. You can override any match.</p>
+          {speakers.map(speaker => {
+            const match = detail.voices[speaker];
+            const selected = match?.voice ?? detail.default_voice;
+            const profile = match?.profile === 'masculine' ? 'Masculine voice' : match?.profile === 'feminine' ? 'Feminine voice' : 'Voice profile unclear';
+            return <div className="voice-row" key={speaker}>
+              <span className="speaker-preview"><Mic size={18}/><span><strong>{speaker}</strong><small>{profile} · {match?.source === 'manual' ? 'Manual override' : match?.source === 'automatic' ? 'AI matched' : 'Default voice'}</small></span></span>
+              <div className="casting-controls">
+              {speakers.length > 1 && <label>Same speaker as
+                <select aria-label={`Same speaker as for ${speaker}`} value={detail.speaker_links[speaker] ?? ''} disabled={!!busy}
+                  onChange={event => { stopClip(); void update(api.linkSpeaker(summary.id, speaker, event.target.value || null)); }}>
+                  <option value="">Independent speaker</option>
+                  {speakers.filter(name => name !== speaker && !detail.speaker_links[name]).map(name => <option key={name}>{name}</option>)}
+                </select></label>}
+              <select aria-label={`Voice for ${speaker}`} disabled={!!busy || !!detail.speaker_links[speaker]} value={match?.source === 'manual' ? selected : ''} onChange={event => { stopClip(); void update(api.voice(summary.id, speaker, event.target.value || null)); }}>
+                <option value="">{match?.source === 'manual' ? 'Use automatic match' : `Auto · ${selected}`}</option>
+                {Array.from(new Set([...voices, selected])).map(voice => <option key={voice} value={voice}>{voice}</option>)}
+              </select></div>
+            </div>;
+          })}
+        </> : <p className="empty-panel">Transcribe the video to match voices to its speakers.</p>}</div> :
+          <div className="dialogue-body" ref={list}>
+            {!transcript?.length && <p className="empty-panel">{transcript ? 'No dialogue was found in this video.' : 'Transcribe the video to review timed dialogue here.'}</p>}
+            {transcript?.map(line => {
+              const translated = tab === 'Translation';
+              const value = translated ? translations[line.id] : line.text;
+              const take = translated ? detail.clips[line.id] : undefined;
+              const canGenerate = translated && currentTranslations.has(line.id);
+              return <div className={`line-row ${currentLine === line.id ? 'is-current' : ''}`} key={line.id} data-line={line.id}>
+                <button className="time-button" title="Play from this line" onClick={() => { stopClip(); command({ ms: line.start_ms, play: true }); }}>{duration(line.start_ms)}</button>
+                <div><small>{line.speaker}</small>
+                {editing === line.id ? <LineEditor line={line} value={value} length={summary.duration_ms}
+                  cancel={() => setEditing(undefined)} save={async (newText, start, end) => {
+                    const saved = await api.line(summary.id, line.id, translated, newText, start, end);
+                    await update(Promise.resolve(saved)); setEditing(undefined);
+                  }}/> : <div><p>{value || 'Translation pending'}</p>
+                  {take && <small>{take.speed === null ? 'Voice outdated' : `Export speed · ${take.speed.toFixed(2)}×`}</small>}
+                  {canGenerate && <button className="text-button retake" disabled={!!busy}
+                    onClick={() => { stopClip(); regenerate(line.id); }}>{take ? 'Regenerate this line' : 'Generate this line'}</button>}
+                </div>}</div>
+                <div className="line-actions">
+                  {take?.speed != null && editing !== line.id && <button disabled={!!busy} className="icon-button" aria-label={playingClip === line.id ? `Stop dubbed line ${line.id}` : `Play dubbed line ${line.id}`}
+                    title={playingClip === line.id ? 'Stop' : 'Preview at export timing'} onClick={() => playClip(line.id)}>
+                    {playingClip === line.id ? <Pause size={16}/> : <Volume2 size={16}/>}
+                  </button>}
+                  {value && editing !== line.id && <button className="text-button" disabled={!!busy} onClick={() => { stopClip(); setEditing(line.id); }}>Edit</button>}
+                </div>
+              </div>;
+            })}
+          </div>}
+      </section>
+      <div className="panel-monitor">
+        {clipError && <p className="error" role="alert">{clipError}</p>}
+        <Monitor detail={detail} source={source} setSource={value => { stopClip(); setSource(value); }} request={request} controller={controller}
+          onTime={onTime} onPlay={stopClip} onPlayingChange={setMonitorPlaying}/>
+      </div>
+      <aside className="panel inspector" aria-label="Dubbing workflow">
+        <div className="panel-title"><h2>Dubbing</h2><button className="text-button model-link" disabled={workflowLocked} onClick={() => setModels(true)}><Settings2 size={15}/> Models</button></div>
+        <div className="inspector-body">
           <ModeSwitch mode={summary.workflow} change={setMode} disabled={workflowLocked}/>
           <div className="soundtrack-summary">
             <Layers size={17} aria-hidden="true"/>
             <div>
               <SeparatorPicker value={detail.models.separation_model} change={model => void chooseSeparator(model)} disabled={workflowLocked}/>
-              <p>{usesSeedAudio && (detail.soundtrack === 'automatic' || detail.soundtrack === 'separated')
-                ? detail.soundtrack === 'automatic' ? 'Sends source audio to BytePlus for paid separation.' : 'Music and effects are saved locally.'
+              <p>{usesSeedAudio && detail.soundtrack === 'automatic' ? 'Sends the source audio to BytePlus for paid separation.'
+                : detail.soundtrack === 'separated' && detail.layers?.dialogue_only ? 'Only speech in dialogue lines is replaced. Music, effects, laughter and songs between lines stay.'
                 : soundtrackCopy[detail.soundtrack]}</p>
               {detail.soundtrack === 'automatic' && <button className="text-button" onClick={usesSeedAudio ? openKeys : openSoundtrackSettings}>
                 {usesSeedAudio ? 'Manage BytePlus key' : usesBandit ? 'BandIt setup' : 'MDX-Net setup'} <ArrowRight size={13}/>
               </button>}
             </div>
           </div>
-          <div className="workflow-status" role="status">
-            {busy && <LoaderCircle className="spin" size={17}/>}<span>{wait
-              ? `${providerName[wait.provider]} rate limit · Retry ${wait.attempt}/${wait.max_retries}${retrySeconds ? ` in ${retrySeconds}s` : ' now'}`
-              : `${title[progress.stage]}${busy && progress.total > 0 ? ` · ${percent}%` : ''}`}</span>
-          </div>
-          {busy && progress.total > 0 && <progress className="workflow-progress" aria-label={title[progress.stage]} value={progress.completed} max={progress.total}/>}
-          {busy && soundtrackStage && <p className="workflow-hint">{usesSeedAudio ? 'BytePlus is separating the source audio into dialogue and background.' : progress.stage === 'preparing_separator' || progress.stage === 'preparing_soundtrack'
-            ? 'The first run may download the local model and runtime.'
-            : 'The local model is separating the soundtrack on this device.'}</p>}
-          {soundtrackError ? <div className="soundtrack-error">
-            <p role="alert">{seedCopyrightFlag ? 'BytePlus flagged the separated audio for a possible copyright restriction.' : 'Soundtrack separation stopped.'} {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
-            {seedCopyrightFlag && <button className="button secondary" disabled={workflowLocked} onClick={() => void chooseSeparator('bandit')}>Switch to BandIt</button>}
-            <details><summary>See error details</summary><p>{soundtrackError}</p></details>
-          </div> : progress.last_error && !busy && <div className="error" role="alert">{progress.last_error}</div>}
+          {!manual && <button className="button primary run-button" disabled={workflowLocked} onClick={() => run('automatic', refresh)}>
+            {busy ? <LoaderCircle className="spin" size={17}/> : <Play size={17} fill="currentColor"/>}
+            {busy ? 'Dubbing in progress…' : progress.stage === 'complete' ? 'Run again' : progress.last_error ? 'Resume automatic dubbing' : 'Start automatic dubbing'}
+          </button>}
+          <PipelineSteps detail={detail} busy={!!busy} locked={workflowLocked} manual={manual} retry={retry}
+            run={action => run(action, refreshable(action) ? refresh : false)}/>
+          {seedCopyrightFlag && <div className="soundtrack-error">
+            <p role="alert">BytePlus flagged the separated audio for a possible copyright restriction. {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
+            <button className="button secondary" disabled={workflowLocked} onClick={() => void chooseSeparator('bandit')}>Switch to BandIt</button>
+          </div>}
           {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
-          {soundtrackError && detail.can_render_saved ? <button className="button primary run-button" disabled={workflowLocked} onClick={() => run('render', false)}><Play size={17}/> Retry soundtrack and render</button>
-            : summary.workflow === 'automatic' ? <button className="button primary run-button" disabled={workflowLocked} onClick={() => run('automatic', refresh)}><Play size={17} fill="currentColor"/> {progress.stage === 'complete' ? 'Run again' : 'Start automatic dubbing'}</button> :
-            <div className="step-buttons">
-              <button className={`button ${audioReady ? 'secondary' : 'primary'}`} disabled={workflowLocked || audioReady} onClick={() => run('separate', false)}><Layers size={18}/> Separate audio layers {audioReady && <Check size={17}/>}</button>
-              <button className="button secondary" disabled={workflowLocked || !audioReady} onClick={() => run('transcribe', refresh)}><AudioLines size={18}/> Transcribe {transcript !== null && <Check size={17}/>}</button>
-              <button className="button secondary" disabled={workflowLocked || !audioReady || transcript === null} onClick={() => run('translate', refresh)}><Languages size={18}/> Translate {translation_ready && <Check size={17}/>}</button>
-              <button className="button primary" disabled={workflowLocked || !audioReady || !translation_ready} onClick={() => run('dub', false)}><Mic size={18}/> Dub and render {progress.stage === 'complete' && <Check size={17}/>}</button>
-            </div>}
-          {detail.can_render_saved && audioReady && !soundtrackError && <button className="text-button offline-action" disabled={workflowLocked} onClick={() => run('render', false)}>Re-render saved audio</button>}
-        </section>
-        <CostPanel item={summary}/>
+          {!manual && detail.can_render_saved && detail.soundtrack !== 'automatic' && !soundtrackError &&
+            <button className="text-button offline-action" disabled={workflowLocked} onClick={() => run('render', false)}>Re-render saved audio</button>}
+          <DriveSpace space={detail.space}/>
+          <CostPanel item={summary}/>
+        </div>
       </aside>
     </div>
+    <Timeline detail={detail} clock={clock} source={source} playing={monitorPlaying} separating={!!busy && soundtrackStage} separator={separator}
+      solo={listen} seek={seekTo} currentLine={currentLine} playingClip={playingClip} playClip={playClip}/>
     {models && <ProjectModels detail={detail} close={() => setModels(false)} saveModels={async value => {
       const saved = await api.models(summary.id, value);
       update(Promise.resolve(saved));
@@ -776,12 +815,14 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
       return updateList();
     }).catch(error => notify(String(error)));
   }
-  function run(id: string, action: Action, refreshDialogue: boolean) {
+  function run(id: string, action: Action, refreshDialogue: boolean, segmentId?: number) {
     if (projectJobs[id]) return;
     setJobs(previous => ({ ...previous, [id]: action }));
-    void api.run(id, action, refreshDialogue).then(value => {
+    const request = segmentId === undefined ? api.run(id, action, refreshDialogue) : api.regenerateLine(id, segmentId);
+    void request.then(value => {
       if (activeRef.current === id) setDetail(value);
-      if (action === 'separate') notify('Audio layers are ready.');
+      if (segmentId !== undefined) notify(`Voice for line ${segmentId} is ready to preview.`);
+      else if (action === 'separate') notify('Vocals are separated. Listen to them in the monitor.');
       else if (value.summary.progress.stage === 'complete') notify('Dubbed video is ready.');
     }).catch(error => notify(String(error))).finally(() => {
       setJobs(previous => Object.fromEntries(Object.entries(previous).filter(([project]) => project !== id)));
@@ -800,19 +841,19 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
   return <div className="app-frame">
     <WindowBar appearance={appearance} savingAppearance={savingAppearance} changeAppearance={value => void changeAppearance(value)}/>
     <div className="app-body">
-      <aside className="sidebar">
+      <aside className={`sidebar ${active ? 'is-compact' : ''}`}>
         <nav aria-label="Main navigation">{nav.map(({ name, icon: Icon }) =>
-          <button key={name} className={page === name ? 'selected' : ''} aria-current={page === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={25}/> {name}</button>
+          <button key={name} className={page === name ? 'selected' : ''} aria-current={page === name ? 'page' : undefined} title={name} onClick={() => navigate(name)}><Icon size={25}/> {name}</button>
         )}</nav>
         <div className="sidebar-footer">
           <SystemUsage/>
-          <button className="api-keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
+          <button className="api-keys" title="API Keys" onClick={() => setKeys(true)}><Crown size={27} fill="currentColor"/> API Keys</button>
         </div>
       </aside>
       <div className="app-content" ref={appContent}>
         {active ? detail?.summary.id === active ?
           <Workspace key={active} detail={detail} busy={projectJobs[active]} back={() => navigate('Projects')} run={(action, refresh) => run(active, action, refresh)}
-            setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
+            regenerate={segmentId => run(active, 'dub', false, segmentId)} setMode={mode => updateProject(api.workflow(active, mode))} update={updateProject} reveal={() => reveal(active)} exportVideo={() => void saveExport(detail.summary)}
             openKeys={() => setKeys(true)} openSoundtrackSettings={() => { navigate('Settings'); setReturnProject(active); }}/> :
             <main className="inner-page"><button className="text-button" onClick={() => navigate('Projects')}><ArrowLeft size={17}/> Projects</button><div className="empty-panel"><LoaderCircle className="spin"/> Loading project…</div></main>
           : page === 'Home' ? <Home choose={() => void choose()} projects={projects} go={openProject}

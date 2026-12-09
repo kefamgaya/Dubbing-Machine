@@ -13,10 +13,38 @@ use std::{
     process::Command,
 };
 
-fn save_fixture_stems(project: &std::path::Path) -> Result<()> {
+/// Saves separated BandIt audio: a 300 Hz voice, 500 Hz music and a 900 Hz
+/// effect between 0.6 s and 0.7 s. `legacy` writes the three-stem layout of
+/// earlier versions; otherwise the vocals and music-and-effects layers.
+fn save_fixture_stems(project: &std::path::Path, legacy: bool) -> Result<()> {
     let directory = project.join("audio/bandit-v2");
     fs::create_dir(&directory)?;
-    for (name, frequency) in [("dialogue", 300.0), ("music", 500.0), ("effects", 900.0)] {
+    let tone = |frequency: f32, frame: u32| {
+        (std::f32::consts::TAU * frequency * frame as f32 / 48_000.0).sin() * 0.05
+    };
+    let effect = |frame: u32| {
+        if (28_800..33_600).contains(&frame) {
+            tone(900.0, frame)
+        } else {
+            0.0
+        }
+    };
+    let tracks: Vec<(&str, Box<dyn Fn(u32) -> f32>)> = if legacy {
+        vec![
+            ("dialogue", Box::new(move |frame| tone(300.0, frame))),
+            ("music", Box::new(move |frame| tone(500.0, frame))),
+            ("effects", Box::new(effect)),
+        ]
+    } else {
+        vec![
+            ("vocals", Box::new(move |frame| tone(300.0, frame))),
+            (
+                "music-and-effects",
+                Box::new(move |frame| tone(500.0, frame) + effect(frame)),
+            ),
+        ]
+    };
+    for (name, signal) in tracks {
         let mut wav = hound::WavWriter::create(
             directory.join(format!("{name}.wav")),
             hound::WavSpec {
@@ -27,17 +55,58 @@ fn save_fixture_stems(project: &std::path::Path) -> Result<()> {
             },
         )?;
         for frame in 0..115_200 {
-            let active = name != "effects" || (28_800..33_600).contains(&frame);
-            let sample = if active {
-                (std::f32::consts::TAU * frequency * frame as f32 / 48_000.0).sin() * 0.05
-            } else {
-                0.0
-            };
+            let sample = signal(frame);
             wav.write_sample(sample)?;
             wav.write_sample(sample)?;
         }
         wav.finalize()?;
     }
+    Ok(())
+}
+
+/// Checks that an export replaced the original voice everywhere and kept the
+/// music and effects under the generated dialogue.
+fn assert_dubbed_mix(export: &std::path::Path) -> Result<()> {
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(export)
+        .args([
+            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+        ])
+        .output()?;
+    ensure!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    let samples: Vec<_> = raw
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let pause = &samples[4800..9600];
+    let line_and_effect = &samples[28_800..33_600];
+    assert!(
+        tone_at(pause, 300.0) < 250.0,
+        "original voice removed between lines"
+    );
+    assert!(tone_at(pause, 500.0) > 900.0, "music kept between lines");
+    assert!(
+        tone_at(line_and_effect, 300.0) < 250.0,
+        "original dialogue suppressed"
+    );
+    assert!(
+        tone_at(line_and_effect, 500.0) > 900.0,
+        "music under the new dialogue"
+    );
+    assert!(
+        tone_at(line_and_effect, 900.0) > 900.0,
+        "effects under the new dialogue"
+    );
+    assert!(
+        tone_at(line_and_effect, 240.0) > 700.0,
+        "generated dialogue"
+    );
     Ok(())
 }
 
@@ -188,7 +257,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
 
     let project =
         project::import(&media, data.path(), "Demo", &video, "English", "Swahili").await?;
-    save_fixture_stems(&project)?;
+    save_fixture_stems(&project, true)?;
     let inference = Fixture::default();
     let settings = Settings::default();
     pipeline::run(
@@ -201,6 +270,14 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
     .await?;
     let status: Progress = storage::load(&project.join("progress.json"))?;
     assert_eq!(status.stage, Stage::SoundtrackReady);
+    let layers = pipeline::saved_layers(&project, settings.separation_model).unwrap();
+    assert!(
+        layers
+            .vocals
+            .is_some_and(|vocals| vocals.ends_with("dialogue.wav")),
+        "earlier three-stem projects keep their dialogue as the vocals layer"
+    );
+    assert_eq!(layers.background.len(), 2);
     assert_eq!(inference.transcriptions.get(), 0);
     assert_eq!(inference.translations.get(), 0);
     assert_eq!(inference.speech.get(), 0);
@@ -316,7 +393,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
         "Swahili",
     )
     .await?;
-    save_fixture_stems(&automatic)?;
+    save_fixture_stems(&automatic, false)?;
     pipeline::run(
         &automatic,
         &settings,
@@ -329,48 +406,11 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
     assert_eq!(inference.translations.get(), 5);
     assert_eq!(inference.speech.get(), 4);
     assert!(automatic.join("exports/dubbed.mp4").is_file());
+    assert_dubbed_mix(&automatic.join("exports/dubbed.mp4"))?;
 
     let export = project.join("exports/dubbed.mp4");
     assert_eq!(media::video_duration(&media, &export).await?, 2400);
-    let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&export)
-        .args([
-            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
-        ])
-        .output()?;
-    ensure!(
-        raw.status.success(),
-        "{}",
-        String::from_utf8_lossy(&raw.stderr)
-    );
-    let samples: Vec<_> = raw
-        .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let pause = &samples[4800..9600];
-    let line_and_effect = &samples[28_800..33_600];
-    assert!(
-        tone_at(pause, 300.0) > 1000.0,
-        "original soundtrack between lines"
-    );
-    assert!(
-        tone_at(line_and_effect, 300.0) < 250.0,
-        "original dialogue suppressed"
-    );
-    assert!(
-        tone_at(line_and_effect, 500.0) > 900.0,
-        "music under the new dialogue"
-    );
-    assert!(
-        tone_at(line_and_effect, 900.0) > 900.0,
-        "effects under the new dialogue"
-    );
-    assert!(
-        tone_at(line_and_effect, 240.0) > 700.0,
-        "generated dialogue"
-    );
+    assert_dubbed_mix(&export)?;
 
     fs::remove_file(export)?;
     let portable = data.path().join("Moved Demo");
@@ -406,7 +446,7 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
         "Swahili",
     )
     .await?;
-    save_fixture_stems(&interrupted)?;
+    save_fixture_stems(&interrupted, false)?;
     inference.fail_speech_at.set(Some(6));
     let error = pipeline::run(
         &interrupted,
@@ -424,7 +464,8 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
 
     let alternate = Settings {
         speech_provider: Provider::OpenRouter,
-        ..changed
+        translation_model: changed.translation_model.clone(),
+        ..Settings::default()
     };
     pipeline::run(
         &interrupted,
@@ -437,6 +478,111 @@ async fn resumes_and_renders_a_portable_project() -> Result<()> {
     assert_eq!(inference.speech.get(), 7);
     assert_eq!(&inference.voice_names.borrow()[4..], ["Puck", "Aoede"]);
     assert!(interrupted.join("exports/dubbed.mp4").is_file());
+
+    verify_editor_workflow(&portable, &media, &changed, &inference).await?;
+    Ok(())
+}
+
+async fn verify_editor_workflow(
+    dir: &std::path::Path,
+    media: &MediaTools,
+    settings: &Settings,
+    inference: &Fixture,
+) -> Result<()> {
+    let record = project::open(dir)?;
+    let takes = || -> Result<_> {
+        let lines: Vec<project::Segment> = storage::load(&dir.join("transcript.json"))?;
+        let translation = storage::load(&dir.join("translation.json"))?;
+        let speakers = storage::load_or_default(&dir.join("speakers.json"))?;
+        let casting = dubbing_machine::voice::assign(&lines, &speakers, &settings.default_voice);
+        pipeline::voice_takes(dir, &record, &lines, &translation, &casting, settings)
+    };
+    let other = dir.join("audio/generated/segment_002.wav");
+    let untouched = fs::metadata(&other)?.modified()?;
+    let speech_calls = inference.speech.get();
+    assert!(takes()?[&1].current());
+    pipeline::edit_line(dir, 1, true, "Habari tena", Some((300, 800)))?;
+    assert!(!takes()?[&1].current());
+    assert!(takes()?[&2].current());
+    assert!(
+        pipeline::line_preview(dir, 1, settings, media)
+            .await
+            .is_err()
+    );
+    assert!(
+        pipeline::render_with_settings(dir, media, settings)
+            .await
+            .is_err()
+    );
+    pipeline::regenerate_line(dir, 1, settings, inference).await?;
+    assert_eq!(speech_calls + 1, inference.speech.get());
+    assert_eq!(fs::metadata(other)?.modified()?, untouched);
+    assert_eq!(takes()?[&1].speed, Some(2.0));
+    let preview = pipeline::line_preview(dir, 1, settings, media).await?;
+    assert_eq!(hound::WavReader::open(&preview)?.duration(), 24_000);
+    // A timing-only edit changes the aligned preview, preserves the script and reuses the voice.
+    pipeline::edit_line(dir, 1, false, "Hello", Some((250, 1000)))?;
+    let longer = pipeline::line_preview(dir, 1, settings, media).await?;
+    assert_ne!(preview, longer);
+    assert_eq!(hound::WavReader::open(longer)?.duration(), 36_000);
+    assert!(
+        fs::read_to_string(dir.join("subtitles/swahili.srt"))?
+            .contains("00:00:00,250 --> 00:00:01,000\nHabari tena")
+    );
+    assert!(pipeline::edit_line(dir, 1, true, "bad", Some((900, 800))).is_err());
+    pipeline::render_with_settings(dir, media, settings).await?;
+    let digest = |file: &std::path::Path| -> Result<_> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(file)
+            .args(["-map", "0:v:0", "-c:v", "copy", "-f", "hash", "-"])
+            .output()?;
+        ensure!(out.status.success(), "Hash video stream");
+        Ok(out.stdout)
+    };
+    assert_eq!(
+        digest(&dir.join(&record.original))?,
+        digest(&dir.join("exports/dubbed.mp4"))?
+    );
+    pipeline::run(
+        dir,
+        settings,
+        inference,
+        RunMode::Only(ManualStage::Dub),
+        Some(media),
+    )
+    .await?;
+    assert_eq!(speech_calls + 1, inference.speech.get());
+
+    let lines: Vec<project::Segment> = storage::load(&dir.join("transcript.json"))?;
+    let mut speakers = project::Speakers::default();
+    dubbing_machine::voice::link(
+        &mut speakers,
+        &lines,
+        &lines[1].speaker,
+        Some(&lines[0].speaker),
+    )?;
+    storage::save(&dir.join("speakers.json"), &speakers)?;
+    assert!(takes()?[&1].current());
+    assert!(!takes()?[&2].current());
+    dubbing_machine::voice::link(&mut speakers, &lines, &lines[1].speaker, None)?;
+    storage::save(&dir.join("speakers.json"), &speakers)?;
+    assert!(takes()?[&2].current());
+
+    let mut oversize = record;
+    oversize.duration_ms = u64::MAX / 2048;
+    storage::save(&dir.join("project.json"), &oversize)?;
+    let error = pipeline::run(
+        dir,
+        settings,
+        inference,
+        RunMode::Through(Through::Export),
+        Some(media),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("project drive"));
+    assert_eq!(speech_calls + 1, inference.speech.get());
     Ok(())
 }
 

@@ -117,6 +117,21 @@ pub enum SeparationModel {
     MdxNet3,
 }
 
+impl SeparationModel {
+    /// The name shown to people for this separator.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bandit => "BandIt v2",
+            Self::SeedAudio => "Seed Audio 1.5",
+            Self::KimVocal2 => "Kim Vocal 2",
+            Self::KimVocal1 => "Kim Vocal 1",
+            Self::MdxVocFt => "UVR-MDX-NET-Voc_FT",
+            Self::MdxMain => "UVR-MDX-NET Main",
+            Self::MdxNet3 => "UVR-MDX-NET 3",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BanditDevice {
@@ -468,7 +483,7 @@ impl InferenceEngine for CloudInference<'_> {
             segments: Vec<Utterance>,
         }
         let prompt = format!(
-            "Transcribe spoken dialogue verbatim. Source language hint: {}. Audio length: {length_ms} ms. Ignore non-speech. Return JSON with segments containing text, speaker, start_ms, and end_ms. Timestamps are integer milliseconds relative to this clip. Split at speaker changes and natural pauses. Use consistent anonymous speaker labels within this clip. Evaluate how each speaker sounds for casting using audible voice qualities only. Set voice_profile to masculine, feminine, or unclear. Do not infer anyone’s identity. For each speaker, choose a consistent Gemini voice_hint using this catalog: {}. Use none if unclear. Pick a different suitable voice for different speakers when possible. Return an empty segments array for silence.",
+            "Transcribe the spoken dialogue of this drama verbatim. Source language hint: {}. Audio length: {length_ms} ms. Transcribe only words people speak. Do not transcribe singing, song lyrics or vocals in music, and ignore wordless sounds such as laughter, sighs, crying or screaming. Return JSON with segments containing text, speaker, start_ms, and end_ms. Timestamps are integer milliseconds relative to this clip. Split at speaker changes and natural pauses. Use consistent anonymous speaker labels within this clip. Evaluate how each speaker sounds for casting using audible voice qualities only. Set voice_profile to masculine, feminine, or unclear. Do not infer anyone’s identity. For each speaker, choose a consistent Gemini voice_hint using this catalog: {}. Use none if unclear. Pick a different suitable voice for different speakers when possible. Return an empty segments array for silence.",
             json!(language),
             crate::voice::ai_catalog()
         );

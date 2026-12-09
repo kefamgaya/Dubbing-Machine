@@ -4,14 +4,12 @@ use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::Deserialize;
 use std::{
     io::Write,
-    ops::Range,
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
 
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
 const BLOCK_FRAMES: usize = 4096;
-const CROSSFADE_FRAMES: u64 = SAMPLE_RATE as u64 * 35 / 1000;
 
 #[derive(Deserialize)]
 struct Probe {
@@ -216,47 +214,43 @@ pub async fn mux(
     output: &Path,
     duration_ms: u64,
 ) -> Result<()> {
-    let mut cmd = ffmpeg(tools);
-    cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
-        .arg(source)
-        .args(["-protocol_whitelist", "file,pipe", "-i"])
-        .arg(mix)
-        .args(["-map", "0:V:0", "-map", "1:a:0"]);
-    if tools.h264_encoder {
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-        ]);
-    } else if compatible_h264(tools, source).await? {
-        cmd.args(["-c:v", "copy"]);
-    } else {
-        cmd.args([
-            "-c:v",
-            "mpeg4",
-            "-q:v",
-            "3",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-        ]);
+    let command = |video_options: &[&str]| {
+        let mut cmd = ffmpeg(tools);
+        cmd.args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(source)
+            .args(["-protocol_whitelist", "file,pipe", "-i"])
+            .arg(mix)
+            .args(["-map", "0:V:0", "-map", "1:a:0"])
+            .args(video_options)
+            .args([
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                "-t",
+                &seconds(duration_ms),
+            ])
+            .arg(output);
+        cmd
+    };
+    if compatible_h264(tools, source).await.unwrap_or(false)
+        && run(command(&["-c:v", "copy"])).await.is_ok()
+    {
+        return Ok(());
     }
-    cmd.args([
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        "-t",
-        &seconds(duration_ms),
-    ])
-    .arg(output);
-    run(cmd).await?;
+    let encoder = if tools.h264_encoder {
+        ["-c:v", "libx264", "-preset", "fast"]
+    } else {
+        ["-c:v", "mpeg4", "-q:v", "3"]
+    };
+    let mut options = encoder.to_vec();
+    options.extend([
+        "-pix_fmt",
+        "yuv420p",
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    ]);
+    run(command(&options)).await?;
     Ok(())
 }
 
@@ -344,58 +338,89 @@ pub struct Clip {
     pub path: PathBuf,
 }
 
+/// The audio bed under the dubbed voices.
 pub(crate) enum Soundtrack {
+    /// A 48 kHz stereo soundtrack played as is: the original audio of a video
+    /// without dialogue, a music-and-effects track the user supplied, or the
+    /// separated soundtrack without the speech of the dubbed lines.
     Bed(PathBuf),
-    Separated {
-        original: PathBuf,
-        background: PathBuf,
-        effects: Option<PathBuf>,
-    },
 }
 
-#[derive(Default)]
-struct DialogueMask {
-    spans: Vec<Range<u64>>,
-    next: usize,
+/// Reads a 48 kHz stereo WAV as interleaved samples scaled to -1.0..1.0.
+pub(crate) fn normalized_samples(
+    reader: &mut WavReader<std::io::BufReader<std::fs::File>>,
+) -> Box<dyn Iterator<Item = Result<f32>> + '_> {
+    let spec = reader.spec();
+    match spec.sample_format {
+        SampleFormat::Float => Box::new(
+            reader
+                .samples::<f32>()
+                .map(|sample| -> Result<f32> { Ok(sample?) }),
+        ),
+        SampleFormat::Int => {
+            let scale = 2f32.powi(i32::from(spec.bits_per_sample) - 1);
+            Box::new(
+                reader
+                    .samples::<i32>()
+                    .map(move |sample| -> Result<f32> { Ok(sample? as f32 / scale) }),
+            )
+        }
+    }
 }
 
-impl DialogueMask {
-    fn new(ranges: impl IntoIterator<Item = Range<u64>>) -> Self {
-        let mut mask = Self::default();
-        for range in ranges {
-            if let Some(previous) = mask.spans.last_mut()
-                && range.start <= previous.end
-            {
-                previous.end = previous.end.max(range.end);
-            } else {
-                mask.spans.push(range);
+/// Writes the gain-weighted sum of equally long 48 kHz stereo WAV files as a
+/// 32-bit float WAV. Used to merge legacy music and effects stems and to derive
+/// a vocals layer as the original minus its background.
+pub(crate) fn combine_tracks(inputs: &[(&Path, f32)], output: &Path) -> Result<()> {
+    let mut readers = inputs
+        .iter()
+        .map(|(path, gain)| {
+            let reader = WavReader::open(path)
+                .with_context(|| format!("Read audio layer {}", path.display()))?;
+            let spec = reader.spec();
+            ensure!(
+                spec.channels == 2 && spec.sample_rate == SAMPLE_RATE,
+                "Audio layer must be 48 kHz stereo: {}",
+                path.display()
+            );
+            Ok((reader, *gain))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let frames = readers
+        .iter()
+        .map(|(reader, _)| reader.duration())
+        .min()
+        .context("Choose at least one audio layer")?;
+    ensure!(
+        readers
+            .iter()
+            .all(|(reader, _)| reader.duration() == frames),
+        "Audio layers have different lengths"
+    );
+    storage::atomic_write(output, |file| {
+        let mut writer = WavWriter::new(
+            std::io::BufWriter::new(file),
+            WavSpec {
+                channels: 2,
+                sample_rate: SAMPLE_RATE,
+                bits_per_sample: 32,
+                sample_format: SampleFormat::Float,
+            },
+        )?;
+        let mut sources = readers
+            .iter_mut()
+            .map(|(reader, gain)| (normalized_samples(reader), *gain))
+            .collect::<Vec<_>>();
+        for _ in 0..u64::from(frames) * 2 {
+            let mut value = 0.0;
+            for (samples, gain) in &mut sources {
+                value += samples.next().context("Audio layer ended early")?? * *gain;
             }
+            writer.write_sample(value)?;
         }
-        mask
-    }
-
-    fn gain(&mut self, frame: u64) -> f32 {
-        while self
-            .spans
-            .get(self.next)
-            .is_some_and(|span| frame >= span.end)
-        {
-            self.next += 1;
-        }
-        let next = self
-            .spans
-            .get(self.next)
-            .map_or(0.0, |span| fade_gain(span.start.saturating_sub(frame)));
-        let previous = self
-            .next
-            .checked_sub(1)
-            .map_or(0.0, |index| fade_gain(frame - self.spans[index].end));
-        next.max(previous)
-    }
-}
-
-fn fade_gain(distance: u64) -> f32 {
-    1.0 - distance.min(CROSSFADE_FRAMES) as f32 / CROSSFADE_FRAMES as f32
+        writer.finalize()?;
+        Ok(())
+    })
 }
 
 pub(crate) fn mix_timeline(
@@ -420,23 +445,14 @@ pub(crate) fn mix_timeline(
         })
         .collect::<Result<Vec<_>>>()?;
     ordered.sort_by_key(|clip| clip.0);
-    let mut mask = DialogueMask::new(ordered.iter().map(|&(start, end, _)| start..end));
     let mut remaining = ordered.into_iter().peekable();
     let mut active = Vec::new();
-    let (mut bed, mut stems) = match soundtrack {
-        Some(Soundtrack::Bed(path)) => (Some(WavReader::open(path)?), None),
-        Some(Soundtrack::Separated {
-            original,
-            background,
-            effects,
-        }) => (
-            Some(WavReader::open(original)?),
-            Some((
-                WavReader::open(background)?,
-                effects.map(WavReader::open).transpose()?,
-            )),
-        ),
-        None => (None, None),
+    let mut bed = match &soundtrack {
+        Some(Soundtrack::Bed(path)) => vec![
+            WavReader::open(path)
+                .with_context(|| format!("Read the soundtrack {}", path.display()))?,
+        ],
+        None => Vec::new(),
     };
     let mut writer = WavWriter::create(
         output,
@@ -453,27 +469,10 @@ pub(crate) fn mix_timeline(
         let stop = (start + BLOCK_FRAMES as u64).min(end);
         let block = &mut buffer[..(stop - start) as usize * 2];
         block.fill(0.0);
-        if let Some(bed) = bed.as_mut() {
-            for (target, sample) in block.iter_mut().zip(bed.samples::<i16>()) {
-                *target = f32::from(sample?);
-            }
-        }
-        if let Some((background, effects)) = stems.as_mut() {
-            let mut background = background.samples::<f32>();
-            let mut effects = effects.as_mut().map(|reader| reader.samples::<f32>());
-            for (offset, stereo) in block.chunks_exact_mut(2).enumerate() {
-                let gain = mask.gain(start + offset as u64);
-                for sample in stereo {
-                    let clean = background
-                        .next()
-                        .context("Separated soundtrack ended early")??;
-                    let effect = match effects.as_mut() {
-                        Some(track) => track.next().context("Effects track ended early")??,
-                        None => 0.0,
-                    };
-                    let clean = (clean + effect) * 32768.0;
-                    *sample += (clean - *sample) * gain;
-                }
+        for track in &mut bed {
+            let mut samples = normalized_samples(track);
+            for target in block.iter_mut() {
+                *target += samples.next().context("Soundtrack ended early")?? * 32768.0;
             }
         }
         active.retain(|&(_, clip_end, _)| clip_end > start);
@@ -555,7 +554,7 @@ pub fn write_pcm_wav(path: &Path, pcm: &[u8], rate: u32) -> Result<()> {
     })
 }
 
-fn frames(ms: u64) -> Result<u64> {
+pub(crate) fn frames(ms: u64) -> Result<u64> {
     ms.checked_mul(u64::from(SAMPLE_RATE / 1000))
         .context("Audio timestamp is too large")
 }

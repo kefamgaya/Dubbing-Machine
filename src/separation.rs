@@ -105,13 +105,38 @@ pub async fn install(
     status(device)
 }
 
-pub(crate) struct Stems {
+/// File names shared by every separator: the isolated voices and the
+/// music-and-effects background that plays under the dubbed voices.
+pub(crate) const VOCALS: &str = "vocals.wav";
+pub(crate) const BACKGROUND: &str = "music-and-effects.wav";
+
+/// The two layers a local separator writes.
+pub(crate) struct Layers {
+    pub vocals: PathBuf,
+    pub background: PathBuf,
+}
+
+impl Layers {
+    pub fn new(folder: &Path) -> Self {
+        Self {
+            vocals: folder.join(VOCALS),
+            background: folder.join(BACKGROUND),
+        }
+    }
+
+    pub fn paths(&self) -> [&Path; 2] {
+        [&self.vocals, &self.background]
+    }
+}
+
+/// The three-stem layout saved by Dubbing Machine 0.2.8 and earlier.
+pub(crate) struct LegacyStems {
     pub speech: PathBuf,
     pub music: PathBuf,
     pub effects: PathBuf,
 }
 
-impl Stems {
+impl LegacyStems {
     pub fn new(folder: &Path) -> Self {
         Self {
             speech: folder.join("dialogue.wav"),
@@ -119,29 +144,24 @@ impl Stems {
             effects: folder.join("effects.wav"),
         }
     }
+}
 
-    fn paths(&self) -> [&Path; 3] {
-        [&self.speech, &self.music, &self.effects]
-    }
-
-    pub fn validate(&self, duration_ms: u64) -> Result<()> {
-        let frames = duration_ms.saturating_mul(u64::from(SAMPLE_RATE)) / 1000;
-        for path in self.paths() {
-            let wav = WavReader::open(path)
-                .with_context(|| format!("Read BandIt stem {}", path.display()))?;
-            let spec = wav.spec();
-            ensure!(
-                spec.channels == 2
-                    && spec.sample_rate == SAMPLE_RATE
-                    && spec.bits_per_sample == 32
-                    && spec.sample_format == SampleFormat::Float
-                    && u64::from(wav.duration()) == frames,
-                "BandIt stem has the wrong format or duration: {}",
-                path.display()
-            );
-        }
-        Ok(())
-    }
+/// Checks that a saved layer is 48 kHz stereo float audio of the project length.
+pub(crate) fn validate_track(path: &Path, duration_ms: u64) -> Result<()> {
+    let frames = duration_ms.saturating_mul(u64::from(SAMPLE_RATE)) / 1000;
+    let wav = WavReader::open(path)
+        .with_context(|| format!("Read the separated audio layer {}", path.display()))?;
+    let spec = wav.spec();
+    ensure!(
+        spec.channels == 2
+            && spec.sample_rate == SAMPLE_RATE
+            && spec.bits_per_sample == 32
+            && spec.sample_format == SampleFormat::Float
+            && u64::from(wav.duration()) == frames,
+        "Separated audio layer has the wrong format or duration: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 pub(crate) struct Separator {
@@ -151,11 +171,7 @@ pub(crate) struct Separator {
 }
 
 impl Separator {
-    pub async fn prepare(offline: bool, device: BanditDevice) -> Result<Self> {
-        Self::prepare_with_progress(offline, device, |_| {}).await
-    }
-
-    async fn prepare_with_progress(
+    pub async fn prepare_with_progress(
         offline: bool,
         device: BanditDevice,
         mut progress: impl FnMut(SetupProgress) + Send,
@@ -258,7 +274,7 @@ impl Separator {
     pub async fn separate(
         &self,
         source: &Path,
-        output: &Stems,
+        output: &Layers,
         progress: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
         let _local_slot = updates::lock_with_timeout(

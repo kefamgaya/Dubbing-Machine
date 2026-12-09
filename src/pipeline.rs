@@ -1,14 +1,14 @@
 use crate::{
     cost::CostStage,
-    mdx,
+    dialogue, mdx,
     media::{self, Clip},
-    project::{self, Progress, Project, Segment, Speakers, Stage, TranslatedSegment, Translation},
+    project::{self, Progress, Project, Segment, Stage, TranslatedSegment, Translation},
     providers::{
         BanditDevice, Inference, InferenceEngine, Provider, ResponseError, SeparationModel,
         Settings, Speech, Usage, Utterance,
     },
     seed_audio::{self, Receipt, SeedAudio},
-    separation::{Separator, Stems},
+    separation::{self, Layers, LegacyStems, Separator, SetupProgress},
     storage,
     tools::MediaTools,
 };
@@ -18,9 +18,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
+
+mod space;
+mod speech;
+pub use space::{ProjectSpace, project_space};
+pub use speech::{VoiceTake, line_preview, regenerate_line, voice_takes};
 
 const CHUNK_MS: u64 = 90_000;
 
@@ -112,18 +116,177 @@ pub async fn render_with_settings(
     job.finish(result)
 }
 
-pub fn has_separated_soundtrack(path: &Path, model: SeparationModel) -> bool {
+/// Separated audio saved in a project for one separation model.
+pub struct SavedLayers {
+    /// The isolated voices of the original soundtrack, once saved.
+    pub vocals: Option<PathBuf>,
+    /// The tracks that together form the music-and-effects background.
+    pub background: Vec<PathBuf>,
+}
+
+/// Finds the separated vocals and background saved for `model`, including the
+/// three-stem BandIt layout written by earlier versions.
+pub fn saved_layers(path: &Path, model: SeparationModel) -> Option<SavedLayers> {
     let folder = soundtrack_cache(path, model);
-    match model {
-        SeparationModel::Bandit => {
-            let stems = Stems::new(&folder);
-            [stems.speech, stems.music, stems.effects]
-                .iter()
-                .all(|path| path.is_file())
-        }
-        SeparationModel::SeedAudio => folder.join(seed_audio::BACKGROUND).is_file(),
-        _ => folder.join(mdx::BACKGROUND).is_file(),
+    let layers = Layers::new(&folder);
+    let legacy = matches!(model, SeparationModel::Bandit).then(|| LegacyStems::new(&folder));
+    let vocals = std::iter::once(&layers.vocals)
+        .chain(legacy.as_ref().map(|stems| &stems.speech))
+        .find(|track| track.is_file())
+        .cloned();
+    if layers.background.is_file() {
+        return Some(SavedLayers {
+            vocals,
+            background: vec![layers.background],
+        });
     }
+    let legacy = legacy?;
+    (legacy.speech.is_file() && legacy.music.is_file() && legacy.effects.is_file()).then(|| {
+        SavedLayers {
+            vocals,
+            background: vec![legacy.music, legacy.effects],
+        }
+    })
+}
+
+pub fn has_separated_soundtrack(path: &Path, model: SeparationModel) -> bool {
+    saved_layers(path, model).is_some()
+}
+
+/// Saves a vocals layer for separators that only returned the background,
+/// computed as the original soundtrack minus that background.
+fn derive_missing_vocals(path: &Path, model: SeparationModel, original: &Path) -> Result<()> {
+    let saved = saved_layers(path, model).context("Separate the audio layers first")?;
+    if saved.vocals.is_some() {
+        return Ok(());
+    }
+    let mut inputs = vec![(original, 1.0)];
+    inputs.extend(saved.background.iter().map(|track| (track.as_path(), -1.0)));
+    media::combine_tracks(
+        &inputs,
+        &soundtrack_cache(path, model).join(separation::VOCALS),
+    )
+}
+
+/// The separated voices limited to the spoken dialogue that the dub replaces,
+/// saved once both the transcript and the separated layers exist.
+pub struct DialogueLayers {
+    /// Speech that overlaps a transcribed line: what the dub replaces.
+    pub speech: PathBuf,
+    /// The music and effects plus every voice away from the dialogue, such
+    /// as laughter, crowds or songs: what plays under the dub.
+    pub bed: PathBuf,
+    /// Where the original voices are replaced, in milliseconds.
+    pub windows: Vec<(u64, u64)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DialogueIndex {
+    fingerprint: String,
+    windows: Vec<(u64, u64)>,
+}
+
+fn dialogue_folder(path: &Path, model: SeparationModel) -> PathBuf {
+    soundtrack_cache(path, model).join("dialogue-only")
+}
+
+/// Identifies the separated layers and line timings the dialogue-only layers
+/// were made from, or `None` before a vocals layer exists.
+fn dialogue_fingerprint(saved: &SavedLayers, transcript: &[Segment]) -> Result<Option<String>> {
+    let Some(vocals) = &saved.vocals else {
+        return Ok(None);
+    };
+    let tracks = std::iter::once(vocals)
+        .chain(&saved.background)
+        .map(|track| {
+            let metadata = fs::metadata(track)?;
+            let modified = metadata
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            Ok((metadata.len(), modified))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let lines: Vec<_> = transcript
+        .iter()
+        .map(|line| (line.start_ms, line.end_ms))
+        .collect();
+    fingerprint(&("dialogue-only-v1", tracks, lines)).map(Some)
+}
+
+/// Returns the dialogue-only layers saved for `model` when they still match
+/// the separated layers and the timing of `transcript`.
+pub fn dialogue_layers(
+    path: &Path,
+    model: SeparationModel,
+    transcript: &[Segment],
+) -> Option<DialogueLayers> {
+    let saved = saved_layers(path, model)?;
+    let expected = dialogue_fingerprint(&saved, transcript).ok()??;
+    let folder = dialogue_folder(path, model);
+    let index: DialogueIndex = storage::load(&folder.join("index.json")).ok()?;
+    let layers = DialogueLayers {
+        speech: folder.join("speech.wav"),
+        bed: folder.join("bed.wav"),
+        windows: index.windows,
+    };
+    (index.fingerprint == expected && layers.speech.is_file() && layers.bed.is_file())
+        .then_some(layers)
+}
+
+/// Saves the dialogue-only layers for `model` unless they are current.
+/// Returns `None` without a transcript or a separated vocals layer.
+fn save_dialogue_layers(
+    path: &Path,
+    model: SeparationModel,
+    transcript: &[Segment],
+) -> Result<Option<DialogueLayers>> {
+    if transcript.is_empty() {
+        return Ok(None);
+    }
+    if let Some(layers) = dialogue_layers(path, model, transcript) {
+        return Ok(Some(layers));
+    }
+    let Some(saved) = saved_layers(path, model) else {
+        return Ok(None);
+    };
+    let (Some(vocals), Some(fingerprint)) =
+        (&saved.vocals, dialogue_fingerprint(&saved, transcript)?)
+    else {
+        return Ok(None);
+    };
+    let (levels, frames) = dialogue::voice_levels(vocals)?;
+    let lines = transcript
+        .iter()
+        .map(|line| Ok((media::frames(line.start_ms)?, media::frames(line.end_ms)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let windows = dialogue::dialogue_windows(&levels, &lines, frames);
+    let folder = dialogue_folder(path, model);
+    fs::create_dir_all(&folder)?;
+    let layers = DialogueLayers {
+        speech: folder.join("speech.wav"),
+        bed: folder.join("bed.wav"),
+        windows: windows
+            .iter()
+            .map(|(start, end)| (start / 48, end.div_ceil(48)))
+            .collect(),
+    };
+    dialogue::split_dialogue(
+        vocals,
+        &saved.background,
+        &windows,
+        &layers.speech,
+        &layers.bed,
+    )?;
+    // The index is written last: it marks the pair of files as complete.
+    storage::save(
+        &folder.join("index.json"),
+        &DialogueIndex {
+            fingerprint,
+            windows: layers.windows.clone(),
+        },
+    )?;
+    Ok(Some(layers))
 }
 
 fn soundtrack_cache(path: &Path, model: SeparationModel) -> PathBuf {
@@ -136,18 +299,6 @@ fn soundtrack_cache(path: &Path, model: SeparationModel) -> PathBuf {
                 .folder
         }
     })
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct SpeechResume {
-    pending: bool,
-    clips: BTreeMap<u32, SpeechClip>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SpeechClip {
-    input: String,
-    cache: String,
 }
 
 struct Job<'a> {
@@ -183,10 +334,42 @@ impl<'a> Job<'a> {
     ) -> Result<()> {
         if matches!(
             mode,
+            RunMode::Through(Through::Export)
+                | RunMode::Only(ManualStage::Separate)
+                | RunMode::Only(ManualStage::Dub)
+        ) {
+            let transcript = self.saved_transcript(project).ok();
+            let budget = project_space(
+                self.path,
+                project,
+                settings.separation_model,
+                transcript.as_deref(),
+            )?;
+            let required = if matches!(mode, RunMode::Only(ManualStage::Separate)) {
+                budget.separation_bytes
+            } else {
+                budget.render_bytes
+            };
+            if let Err(error) = budget.check(required) {
+                let stage = if matches!(mode, RunMode::Only(ManualStage::Dub)) {
+                    Stage::Rendering
+                } else {
+                    Stage::PreparingSoundtrack
+                };
+                self.checkpoint(stage, 0, 0)?;
+                return Err(error);
+            }
+        }
+        if matches!(
+            mode,
             RunMode::Through(Through::Export) | RunMode::Only(ManualStage::Separate)
         ) {
             let previous = std::mem::take(&mut self.progress);
             self.prepare_soundtrack(project, settings).await?;
+            if let Ok(transcript) = self.saved_transcript(project) {
+                self.refresh_dialogue(settings.separation_model, &transcript)
+                    .await;
+            }
             if matches!(mode, RunMode::Only(ManualStage::Separate)) {
                 if matches!(
                     previous.stage,
@@ -211,6 +394,8 @@ impl<'a> Job<'a> {
                     &transcript,
                     |segment| &segment.text,
                 )?;
+                self.refresh_dialogue(settings.separation_model, &transcript)
+                    .await;
                 if matches!(
                     mode,
                     RunMode::Through(Through::Transcript) | RunMode::Only(ManualStage::Transcribe)
@@ -247,7 +432,7 @@ impl<'a> Job<'a> {
             self.translate(project, &transcript, settings, inference, refresh)
                 .await?
         };
-        self.translation_subtitles(project, &transcript, &translated)?;
+        write_translation_subtitles(self.path, project, &transcript, &translated)?;
         if matches!(
             mode,
             RunMode::Through(Through::Translation) | RunMode::Only(ManualStage::Translate)
@@ -257,7 +442,8 @@ impl<'a> Job<'a> {
 
         self.synthesize(project, &transcript, &translated, settings, inference)
             .await?;
-        self.render_timeline(project, &transcript, settings).await
+        self.render_timeline(project, &transcript, &translated, settings)
+            .await
     }
 
     fn saved_transcript(&self, project: &Project) -> Result<Vec<Segment>> {
@@ -280,13 +466,13 @@ impl<'a> Job<'a> {
         {
             return Ok(());
         }
-        let folder = soundtrack_cache(self.path, settings.separation_model);
-        if has_separated_soundtrack(self.path, settings.separation_model) {
-            return Self::validate_soundtrack(
-                &folder,
-                settings.separation_model,
-                project.duration_ms,
-            );
+        let model = settings.separation_model;
+        let folder = soundtrack_cache(self.path, model);
+        if let Some(saved) = saved_layers(self.path, model) {
+            Self::validate_layers(&saved, &folder, project.duration_ms)?;
+            if saved.vocals.is_some() {
+                return Ok(());
+            }
         }
         let tools = self.media_tools()?;
         let original = self.path.join(&project.original);
@@ -295,9 +481,35 @@ impl<'a> Job<'a> {
         }
         let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
         let normalized = scratch.path().join("soundtrack.wav");
+        self.checkpoint_detail(
+            Stage::PreparingSoundtrack,
+            0,
+            0,
+            Some("Reading the original soundtrack".into()),
+        )?;
         media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
-        self.separate_layers(&normalized, &folder, project.duration_ms, settings, true)
-            .await
+        if saved_layers(self.path, model).is_none() {
+            self.separate_layers(&normalized, &folder, project.duration_ms, settings, true)
+                .await?;
+        }
+        self.derive_vocals(&normalized, model).await
+    }
+
+    /// Prepares the dialogue-only layers for listening once both the transcript
+    /// and the separated layers exist. A failure here only delays them: the
+    /// render makes them again and reports any error.
+    async fn refresh_dialogue(&mut self, model: SeparationModel, transcript: &[Segment]) {
+        let path = self.path.to_owned();
+        let transcript = transcript.to_vec();
+        let _ =
+            tokio::task::spawn_blocking(move || save_dialogue_layers(&path, model, &transcript))
+                .await;
+    }
+
+    async fn derive_vocals(&mut self, original: &Path, model: SeparationModel) -> Result<()> {
+        let path = self.path.to_owned();
+        let original = original.to_owned();
+        tokio::task::spawn_blocking(move || derive_missing_vocals(&path, model, &original)).await?
     }
 
     async fn transcribe(
@@ -329,6 +541,8 @@ impl<'a> Job<'a> {
             if !original.try_exists()? {
                 self.checkpoint(Stage::Extracting, 0, 1)?;
                 let wav = scratch.path().join("original.wav");
+                // Transcription always hears the original soundtrack, so it does
+                // not depend on separation and never inherits separation artifacts.
                 media::extract_dialogue_input(tools, &source, &wav, project.duration_ms).await?;
                 storage::copy(&wav, &original)?;
             }
@@ -342,7 +556,7 @@ impl<'a> Job<'a> {
             {
                 let length = (project.duration_ms - offset).min(CHUNK_MS);
                 let key = fingerprint(&(
-                    "transcribe-v2",
+                    "transcribe-v3",
                     &project.source_language,
                     settings.transcription_provider,
                     settings.transcription_model(),
@@ -463,91 +677,6 @@ impl<'a> Job<'a> {
         Ok(translation)
     }
 
-    async fn synthesize(
-        &mut self,
-        project: &Project,
-        transcript: &[Segment],
-        translation: &Translation,
-        settings: &Settings,
-        inference: &impl InferenceEngine,
-    ) -> Result<()> {
-        let speakers: Speakers = storage::load_or_default(&self.path.join("speakers.json"))?;
-        let casting = crate::voice::assign(transcript, &speakers, &settings.default_voice);
-        let work = self.path.join(".work");
-        let progress_path = work.join("speech-resume.json");
-        let mut resume: SpeechResume = storage::load_or_default(&progress_path)?;
-        let allow_legacy_resume = self.legacy_speech_resume && !progress_path.try_exists()?;
-        if !resume.pending {
-            resume.clips.clear();
-            resume.pending = true;
-            storage::save(&progress_path, &resume)?;
-        }
-        self.checkpoint(Stage::Synthesizing, 0, transcript.len())?;
-        for (index, segment) in transcript.iter().enumerate() {
-            let voice = &casting[&segment.speaker].voice;
-            let text = translated_text(translation, segment)?;
-            let input = fingerprint(&(segment.id, text, voice, &project.target_language))?;
-            let legacy = fingerprint(&(
-                "speech-v1",
-                segment.id,
-                text,
-                voice,
-                &project.target_language,
-                &settings.speech_model,
-            ))?;
-            let selected_key = match settings.speech_provider {
-                Provider::Gemini => legacy.clone(),
-                Provider::OpenRouter => {
-                    fingerprint(&("speech-openrouter-v1", &input, settings.speech_model()))?
-                }
-                Provider::Byteplus => {
-                    anyhow::bail!("BytePlus is available for soundtrack separation")
-                }
-            };
-            let mut key = selected_key;
-            if let Some(saved) = resume.clips.get(&segment.id)
-                && saved.input == input
-                && saved.cache.len() == 64
-                && saved.cache.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && work.join(format!("{}.wav", saved.cache)).try_exists()?
-            {
-                key = saved.cache.clone();
-            } else if allow_legacy_resume && work.join(format!("{legacy}.wav")).try_exists()? {
-                key = legacy;
-            }
-            let wav = work.join(format!("{key}.wav"));
-            if !wav.try_exists()? {
-                let scratch = tempfile::tempdir_in(&work)?;
-                let pending = scratch.path().join("speech.wav");
-                let response = inference.speak(text, &project.target_language, voice).await;
-                let reply = self
-                    .record_response(&key, CostStage::Dubbing, response)
-                    .with_context(|| format!("Generate speech for segment {}", segment.id))?;
-                match reply.data {
-                    Speech::Wav(bytes) => {
-                        storage::atomic_write(&pending, |file| Ok(file.write_all(&bytes)?))?
-                    }
-                    Speech::Pcm { bytes, rate } => media::write_pcm_wav(&pending, &bytes, rate)?,
-                }
-                ensure!(
-                    hound::WavReader::open(&pending)?.duration() > 0,
-                    "Empty speech WAV for segment {}",
-                    segment.id
-                );
-                storage::copy(&pending, &wav)?;
-            }
-            resume
-                .clips
-                .insert(segment.id, SpeechClip { input, cache: key });
-            storage::save(&progress_path, &resume)?;
-            storage::copy(&wav, &self.generated_audio(segment.id))?;
-            self.checkpoint(Stage::Synthesizing, index + 1, transcript.len())?;
-        }
-        resume.pending = false;
-        storage::save(&progress_path, &resume)?;
-        Ok(())
-    }
-
     async fn render_saved(&mut self, project: &Project, settings: &Settings) -> Result<()> {
         self.checkpoint(Stage::Rendering, 0, 1)?;
         let transcript = self.saved_transcript(project)?;
@@ -558,27 +687,53 @@ impl<'a> Job<'a> {
             &transcript,
             |segment| &segment.text,
         )?;
-        self.translation_subtitles(project, &transcript, &translation)?;
-        self.render_timeline(project, &transcript, settings).await
+        write_translation_subtitles(self.path, project, &transcript, &translation)?;
+        self.render_timeline(project, &transcript, &translation, settings)
+            .await
     }
 
     async fn render_timeline(
         &mut self,
         project: &Project,
         transcript: &[Segment],
+        translation: &Translation,
         settings: &Settings,
     ) -> Result<()> {
         let tools = self.media_tools()?;
+        let speakers = storage::load_or_default(&self.path.join("speakers.json"))?;
+        let casting = crate::voice::assign(transcript, &speakers, &settings.default_voice);
+        let takes = voice_takes(
+            self.path,
+            project,
+            transcript,
+            translation,
+            &casting,
+            settings,
+        )?;
+        for line in transcript {
+            ensure!(
+                takes.get(&line.id).is_some_and(|take| take.current()),
+                "Generate a current voice for line {} before rendering",
+                line.id
+            );
+        }
+        let budget = project_space(
+            self.path,
+            project,
+            settings.separation_model,
+            Some(transcript),
+        )?;
+        budget.check(budget.render_bytes)?;
         let scratch = tempfile::tempdir_in(self.path.join(".work"))?;
         let soundtrack = self
-            .soundtrack(project, transcript.is_empty(), scratch.path(), settings)
+            .soundtrack(project, transcript, scratch.path(), settings)
             .await?;
         self.checkpoint(Stage::Rendering, 0, transcript.len() + 1)?;
         let mut clips = Vec::new();
         for (index, segment) in transcript.iter().enumerate() {
-            let input = self.generated_audio(segment.id);
+            let input = &takes[&segment.id].path;
             let output = scratch.path().join(format!("aligned-{}.wav", segment.id));
-            media::align_speech(tools, &input, &output, segment.end_ms - segment.start_ms)
+            media::align_speech(tools, input, &output, segment.end_ms - segment.start_ms)
                 .await
                 .with_context(|| format!("Align speech for segment {}", segment.id))?;
             clips.push(Clip {
@@ -613,7 +768,7 @@ impl<'a> Job<'a> {
     async fn soundtrack(
         &mut self,
         project: &Project,
-        no_dialogue: bool,
+        transcript: &[Segment],
         scratch: &Path,
         settings: &Settings,
     ) -> Result<Option<media::Soundtrack>> {
@@ -629,47 +784,55 @@ impl<'a> Job<'a> {
         if !media::has_audio(tools, &original).await? {
             return Ok(None);
         }
-        media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
-        if no_dialogue {
+        if transcript.is_empty() {
+            media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
             return Ok(Some(media::Soundtrack::Bed(normalized)));
         }
 
-        let folder = soundtrack_cache(self.path, settings.separation_model);
-        if has_separated_soundtrack(self.path, settings.separation_model) {
-            Self::validate_soundtrack(&folder, settings.separation_model, project.duration_ms)?;
-        } else {
-            self.separate_layers(&normalized, &folder, project.duration_ms, settings, false)
-                .await?;
+        let model = settings.separation_model;
+        let folder = soundtrack_cache(self.path, model);
+        let saved = saved_layers(self.path, model);
+        if let Some(saved) = &saved {
+            Self::validate_layers(saved, &folder, project.duration_ms)?;
         }
-        let (background, effects) = match settings.separation_model {
-            SeparationModel::Bandit => {
-                let stems = Stems::new(&folder);
-                (stems.music, Some(stems.effects))
+        if saved.as_ref().is_none_or(|layers| layers.vocals.is_none()) {
+            media::normalize_background(tools, &original, &normalized, project.duration_ms).await?;
+            if saved.is_none() {
+                self.separate_layers(&normalized, &folder, project.duration_ms, settings, false)
+                    .await?;
             }
-            SeparationModel::SeedAudio => (folder.join(seed_audio::BACKGROUND), None),
-            _ => (folder.join(mdx::BACKGROUND), None),
-        };
-        Ok(Some(media::Soundtrack::Separated {
-            original: normalized,
-            background,
-            effects,
-        }))
+            self.derive_vocals(&normalized, model).await?;
+            fs::remove_file(&normalized)?;
+        }
+        self.checkpoint_detail(
+            Stage::Rendering,
+            0,
+            0,
+            Some("Keeping only the spoken dialogue to replace".into()),
+        )?;
+        let path = self.path.to_owned();
+        let lines = transcript.to_vec();
+        let layers =
+            tokio::task::spawn_blocking(move || save_dialogue_layers(&path, model, &lines))
+                .await??
+                .context("Separated voices are missing")?;
+        // Only the speech in dialogue lines is replaced. Music, effects and
+        // voices away from the lines, such as laughter or songs, stay.
+        Ok(Some(media::Soundtrack::Bed(layers.bed)))
     }
 
-    fn validate_soundtrack(folder: &Path, model: SeparationModel, duration_ms: u64) -> Result<()> {
-        match model {
-            SeparationModel::Bandit => Stems::new(folder).validate(duration_ms),
-            SeparationModel::SeedAudio => {
-                seed_audio::validate(&folder.join(seed_audio::BACKGROUND), duration_ms)
-            }
-            _ => mdx::validate(&folder.join(mdx::BACKGROUND), duration_ms),
-        }
-        .with_context(|| {
-            format!(
-                "Move the invalid soundtrack cache at {} out of the project and retry",
-                folder.display()
-            )
-        })
+    fn validate_layers(saved: &SavedLayers, folder: &Path, duration_ms: u64) -> Result<()> {
+        saved
+            .vocals
+            .iter()
+            .chain(&saved.background)
+            .try_for_each(|track| separation::validate_track(track, duration_ms))
+            .with_context(|| {
+                format!(
+                    "Move the invalid soundtrack cache at {} out of the project and retry",
+                    folder.display()
+                )
+            })
     }
 
     async fn separate_layers(
@@ -686,47 +849,81 @@ impl<'a> Job<'a> {
         } else {
             (Stage::PreparingSeparator, Stage::SeparatingAudio)
         };
-        self.checkpoint(preparing, 0, 0)?;
-        if matches!(settings.separation_model, SeparationModel::SeedAudio) {
+        let model = settings.separation_model;
+        let label = model.label();
+        self.checkpoint_detail(
+            preparing,
+            0,
+            0,
+            Some(format!("Checking the {label} model on this device")),
+        )?;
+        if matches!(model, SeparationModel::SeedAudio) {
             return self
                 .separate_seed_audio(normalized, folder, duration_ms, separating)
                 .await;
         }
-        if let Some(model) = mdx::model(settings.separation_model) {
+        let staging = self.path.join(".work").join(
+            folder
+                .file_name()
+                .context("Missing soundtrack folder name")?,
+        );
+        fs::create_dir_all(&staging)?;
+        let output = Layers::new(&staging);
+        let working = Some(format!(
+            "Splitting the voices from the music and effects with {label}"
+        ));
+        if let Some(entry) = mdx::model(model) {
             let separator =
-                mdx::Separator::prepare(model, settings.mdx_device, tools.offline, |_| {}).await?;
-            let staging = self.path.join(".work").join(model.folder);
-            fs::create_dir_all(&staging)?;
-            let background = staging.join(mdx::BACKGROUND);
-            self.checkpoint(separating, 0, 0)?;
-            separator
-                .separate(normalized, &background, |done, total| {
-                    self.checkpoint(separating, done, total)
+                mdx::Separator::prepare(entry, settings.mdx_device, tools.offline, |update| {
+                    let _ = self.setup_checkpoint(preparing, label, update);
                 })
                 .await?;
-            mdx::validate(&background, duration_ms)?;
-            fs::create_dir_all(folder)?;
-            fs::rename(background, folder.join(mdx::BACKGROUND))?;
-            return Ok(());
+            self.checkpoint_detail(separating, 0, 0, working.clone())?;
+            separator
+                .separate(normalized, &output, |done, total| {
+                    self.checkpoint_detail(separating, done, total, working.clone())
+                })
+                .await?;
+        } else {
+            let separator =
+                Separator::prepare_with_progress(tools.offline, settings.bandit_device, |update| {
+                    let _ = self.setup_checkpoint(preparing, label, update);
+                })
+                .await?;
+            self.checkpoint_detail(separating, 0, 0, working.clone())?;
+            separator
+                .separate(normalized, &output, |done, total| {
+                    self.checkpoint_detail(separating, done, total, working.clone())
+                })
+                .await?;
         }
-        ensure!(
-            !folder.try_exists()?,
-            "Move the incomplete BandIt cache at {} out of the project and retry",
-            folder.display()
-        );
-        let separator = Separator::prepare(tools.offline, settings.bandit_device).await?;
-        self.checkpoint(separating, 0, 0)?;
-        let staging = self.path.join(".work/bandit-v2");
-        fs::create_dir_all(&staging)?;
-        let new_stems = Stems::new(&staging);
-        separator
-            .separate(normalized, &new_stems, |done, total| {
-                self.checkpoint(separating, done, total)
-            })
-            .await?;
-        new_stems.validate(duration_ms)?;
-        fs::rename(staging, folder)?;
+        for track in output.paths() {
+            separation::validate_track(track, duration_ms)?;
+        }
+        fs::create_dir_all(folder)?;
+        let saved = Layers::new(folder);
+        // The background is written last: its presence marks a complete cache.
+        fs::rename(&output.vocals, &saved.vocals)?;
+        fs::rename(&output.background, &saved.background)?;
+        let _ = fs::remove_dir_all(staging);
         Ok(())
+    }
+
+    fn setup_checkpoint(&mut self, stage: Stage, label: &str, update: SetupProgress) -> Result<()> {
+        match update {
+            SetupProgress::DownloadingModel { downloaded, total } => self.checkpoint_detail(
+                stage,
+                usize::try_from(downloaded)?,
+                usize::try_from(total)?,
+                Some(format!("Downloading the {label} model (first run only)")),
+            ),
+            SetupProgress::InstallingRuntime => self.checkpoint_detail(
+                stage,
+                0,
+                0,
+                Some("Installing the local audio runtime (first run only, a few minutes)".into()),
+            ),
+        }
     }
 
     async fn separate_seed_audio(
@@ -789,38 +986,10 @@ impl<'a> Job<'a> {
         fs::create_dir_all(folder)?;
         let destination = folder.join(seed_audio::BACKGROUND);
         tokio::task::spawn_blocking(move || seed_audio::stitch(&pieces, &destination)).await??;
-        Self::validate_soundtrack(folder, SeparationModel::SeedAudio, duration_ms)?;
+        seed_audio::validate(&folder.join(seed_audio::BACKGROUND), duration_ms)?;
         // The final WAV replaces the per-chunk cache once published.
         let _ = fs::remove_dir_all(work);
         Ok(())
-    }
-
-    fn translation_subtitles(
-        &self,
-        project: &Project,
-        transcript: &[Segment],
-        translation: &Translation,
-    ) -> Result<()> {
-        let mut texts = BTreeMap::new();
-        for segment in transcript {
-            texts.insert(segment.id, translated_text(translation, segment)?);
-        }
-        let name = project.target_language.to_lowercase();
-        let name = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect::<String>();
-        let name = name.trim_matches('-');
-        let name = if name.is_empty() || name == "original" {
-            "dubbed"
-        } else {
-            name
-        };
-        media::subtitles(
-            &self.path.join(format!("subtitles/{name}.srt")),
-            transcript,
-            |segment| texts[&segment.id],
-        )
     }
 
     fn generated_audio(&self, id: u32) -> PathBuf {
@@ -829,12 +998,23 @@ impl<'a> Job<'a> {
     }
 
     fn checkpoint(&mut self, stage: Stage, completed: usize, total: usize) -> Result<()> {
+        self.checkpoint_detail(stage, completed, total, None)
+    }
+
+    fn checkpoint_detail(
+        &mut self,
+        stage: Stage,
+        completed: usize,
+        total: usize,
+        detail: Option<String>,
+    ) -> Result<()> {
         self.progress = Progress {
             stage,
             completed,
             total,
             last_error: None,
             rate_limit: None,
+            detail,
         };
         storage::save(&self.path.join("progress.json"), &self.progress)
     }
@@ -897,6 +1077,139 @@ fn translated_text<'a>(translation: &'a Translation, segment: &Segment) -> Resul
         .map(|entry| entry.text.as_str())
         .filter(|text| !text.trim().is_empty())
         .with_context(|| format!("Missing translation for segment {}", segment.id))
+}
+
+fn write_translation_subtitles(
+    path: &Path,
+    project: &Project,
+    transcript: &[Segment],
+    translation: &Translation,
+) -> Result<()> {
+    let mut texts = BTreeMap::new();
+    for segment in transcript {
+        let entry = current_translation(project, segment, translation).with_context(|| {
+            format!("Translate line {} before writing its subtitles", segment.id)
+        })?;
+        texts.insert(segment.id, entry.text.as_str());
+    }
+    let name = project.target_language.to_lowercase();
+    let name = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>();
+    let name = name.trim_matches('-');
+    let name = if name.is_empty() || name == "original" {
+        "dubbed"
+    } else {
+        name
+    };
+    media::subtitles(
+        &path.join(format!("subtitles/{name}.srt")),
+        transcript,
+        |segment| texts[&segment.id],
+    )
+}
+
+/// Edit dialogue under the project lock. Timing edits retain an existing, current
+/// translation so the editor can audition the new slot without calling a provider.
+pub fn edit_line(
+    path: &Path,
+    id: u32,
+    translated: bool,
+    text: &str,
+    timing: Option<(u64, u64)>,
+) -> Result<()> {
+    let _lock = project::lock(path)?;
+    let text = text.trim();
+    ensure!(!text.is_empty(), "Dialogue cannot be empty");
+    let project = project::open(path)?;
+    let transcript_path = path.join("transcript.json");
+    let translation_path = path.join("translation.json");
+    let mut lines: Vec<Segment> = storage::load(&transcript_path)?;
+    let mut translation: Translation = storage::load_or_default(&translation_path)?;
+    let line = lines
+        .iter_mut()
+        .find(|line| line.id == id)
+        .context("Dialogue line was not found")?;
+    let previous_source = translation_source(&project, line)?;
+    let source_changed = !translated && line.text != text;
+    let time_changed = timing.is_some_and(|times| times != (line.start_ms, line.end_ms));
+    if let Some((start, end)) = timing {
+        ensure!(
+            start < end && end <= project.duration_ms,
+            "Choose a start before the end, inside the video"
+        );
+        line.start_ms = start;
+        line.end_ms = end;
+    }
+    let mut translation_changed = false;
+    if translated || time_changed {
+        let entry = translation
+            .segments
+            .get_mut(&id)
+            .filter(|entry| entry.source_fingerprint == previous_source);
+        ensure!(
+            !translated || entry.is_some(),
+            "Translate the updated transcript before editing this line"
+        );
+        if let Some(entry) = entry {
+            if translated {
+                translation_changed = entry.text != text;
+                entry.text = text.to_owned();
+            }
+            if time_changed && !source_changed {
+                entry.source_fingerprint = translation_source(&project, line)?;
+                translation_changed = true;
+            }
+        }
+    }
+    if source_changed {
+        line.text = text.to_owned();
+    }
+    if !source_changed && !time_changed && !translation_changed {
+        return Ok(());
+    }
+    project::validate_transcript(&mut lines, project.duration_ms)?;
+    let ready = lines
+        .iter()
+        .all(|line| current_translation(&project, line, &translation).is_some());
+    storage::save(
+        &path.join("progress.json"),
+        &Progress {
+            stage: if ready {
+                Stage::TranslationReady
+            } else {
+                Stage::TranscriptReady
+            },
+            completed: lines.len(),
+            total: lines.len(),
+            ..Progress::default()
+        },
+    )?;
+    if source_changed || time_changed {
+        storage::save(&transcript_path, &lines)?;
+        media::subtitles(&path.join("subtitles/original.srt"), &lines, |line| {
+            &line.text
+        })?;
+    }
+    if translation_changed {
+        storage::save(&translation_path, &translation)?;
+    }
+    if ready {
+        write_translation_subtitles(path, &project, &lines, &translation)?;
+    }
+    Ok(())
+}
+
+pub fn current_translation<'a>(
+    project: &Project,
+    line: &Segment,
+    translation: &'a Translation,
+) -> Option<&'a TranslatedSegment> {
+    translation.segments.get(&line.id).filter(|entry| {
+        !entry.text.trim().is_empty()
+            && translation_source(project, line).is_ok_and(|key| key == entry.source_fingerprint)
+    })
 }
 
 pub fn translation_source(project: &Project, segment: &Segment) -> Result<String> {

@@ -78,7 +78,7 @@ function Picker({ model, value, change }: { model: ModelKey; value: string; chan
 export function SeparatorPicker({ value, change, disabled }: { value: SeparationModel; change: (model: SeparationModel) => void; disabled?: boolean }) {
   return <label>Audio separator
     <select value={value} disabled={disabled} onChange={e => change(e.target.value as SeparationModel)}>
-      <option value="bandit">BandIt v2 · Offline</option>
+      <option value="bandit">BandIt v2 · Best for dramas</option>
       <optgroup label="Local MDX-Net">
         {Object.entries(mdxModels).map(([model, name]) => <option key={model} value={model}>
           {name}{model === 'kim_vocal2' ? ' · Recommended MDX' : ''}

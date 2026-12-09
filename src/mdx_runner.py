@@ -100,14 +100,24 @@ def completed_frames(path, total):
     return 0
 
 
-def separate(source, output, model, digest, device, n_fft, bins, gain):
+def write_block(path, start, samples):
+    if start == 0:
+        writer = sf.SoundFile(path, "w", RATE, 2, subtype="FLOAT", format="WAV")
+    else:
+        writer = sf.SoundFile(path, "r+")
+        writer.seek(start)
+    with writer:
+        writer.write(samples)
+
+
+def separate(source, vocals_path, background_path, model, digest, device, n_fft, bins, gain):
     with model.open("rb") as checkpoint:
         if hashlib.file_digest(checkpoint, "sha256").hexdigest() != digest:
             raise ValueError(f"Invalid MDX checkpoint: {model}")
     with sf.SoundFile(source) as reader:
         if (reader.samplerate, reader.channels) != (RATE, 2) or reader.frames <= 0:
             raise ValueError("The separator needs a nonempty 48 kHz stereo soundtrack.")
-        done = completed_frames(output, reader.frames)
+        done = min(completed_frames(path, reader.frames) for path in (vocals_path, background_path))
         total = (reader.frames + BLOCK - 1) // BLOCK
         print(f"{(done + BLOCK - 1) // BLOCK}/{total}", flush=True)
         if done == reader.frames:
@@ -119,21 +129,19 @@ def separate(source, output, model, digest, device, n_fft, bins, gain):
             read_end = min(end + CONTEXT, reader.frames)
             reader.seek(read_start)
             original = reader.read(read_end - read_start, dtype="float32", always_2d=True)
-            # The residual retains both music and sound effects in stereo.
             keep = slice(start - read_start, end - read_start)
-            background = original[keep] - separator.vocals(original)[keep] * gain
-            if len(background) != end - start or not np.isfinite(background).all():
-                raise ValueError("The separator generated invalid samples.")
-            if start == 0:
-                writer = sf.SoundFile(output, "w", RATE, 2, subtype="FLOAT", format="WAV")
-            else:
-                writer = sf.SoundFile(output, "r+")
-                writer.seek(start)
-            with writer:
-                writer.write(background)
+            vocals = separator.vocals(original)[keep] * gain
+            # The residual keeps both music and sound effects in stereo.
+            background = original[keep] - vocals
+            for samples in (vocals, background):
+                if len(samples) != end - start or not np.isfinite(samples).all():
+                    raise ValueError("The separator generated invalid samples.")
+            write_block(vocals_path, start, vocals)
+            write_block(background_path, start, background)
             print(f"{start // BLOCK + 1}/{total}", flush=True)
 
 
 if __name__ == "__main__":
-    source, output, model, digest, device, n_fft, bins, gain = sys.argv[1:]
-    separate(Path(source), Path(output), Path(model), digest, device, int(n_fft), int(bins), float(gain))
+    source, vocals, background, model, digest, device, n_fft, bins, gain = sys.argv[1:]
+    separate(Path(source), Path(vocals), Path(background), Path(model), digest, device,
+             int(n_fft), int(bins), float(gain))

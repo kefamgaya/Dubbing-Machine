@@ -1,4 +1,7 @@
-"""Run the BandIt v2 separator on bounded stereo windows."""
+"""Run the BandIt v2 separator on bounded stereo windows.
+
+Writes two layers: isolated vocals and the music-and-effects background.
+"""
 
 import argparse
 from contextlib import ExitStack
@@ -14,6 +17,7 @@ RATE = 48000
 BLOCK = 24 * RATE
 CONTEXT = 4 * RATE
 STEMS = ("speech", "music", "effects")
+LAYERS = ("vocals", "background")
 
 
 def completed_frames(paths, total):
@@ -82,8 +86,14 @@ def separate(args):
                     stems = session.infer(samples.T, sample_rate=RATE)
             else:
                 stems = dict.fromkeys(STEMS, samples.T)
-            for name, path in zip(STEMS, args.outputs):
-                frames = stems[name][:, start - first : end - first].T
+            # Dubbing only needs two layers: the voices to replace and
+            # everything else (music and effects) to keep under the new voices.
+            layers = {
+                "vocals": stems["speech"],
+                "background": stems["music"] + stems["effects"],
+            }
+            for name, path in zip(LAYERS, args.outputs):
+                frames = layers[name][:, start - first : end - first].T
                 if frames.shape != (end - start, 2) or not np.isfinite(frames).all():
                     raise ValueError(f"BandIt returned invalid {name} audio")
                 if start == 0:
@@ -102,5 +112,5 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("sha256")
     parser.add_argument("device", choices=("cpu", "cuda"))
-    parser.add_argument("outputs", nargs=3)
+    parser.add_argument("outputs", nargs=2)
     separate(parser.parse_args())
