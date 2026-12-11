@@ -1,10 +1,11 @@
 import { useId } from 'react';
 import { AudioLines, Languages, Layers, Mic, RotateCcw } from 'lucide-react';
-import { mdxModels, type InferenceProvider, type ModelConfig, type SeparationModel } from './api';
+import { mdxModels, type TranscriptionProvider, type ModelConfig, type SeparationModel } from './api';
 
 export const recommendedModels: ModelConfig = {
   separation_model: 'bandit',
-  transcription_provider: 'gemini',
+  transcription_provider: 'assemblyai',
+  assemblyai_transcription_model: 'assemblyai-stt-3-7',
   gemini_transcription_model: 'gemini-3.8-flash',
   openrouter_transcription_model: 'google/gemini-3.8-flash',
   translation_provider: 'open_router',
@@ -19,6 +20,10 @@ type ProviderKey = Extract<keyof ModelConfig, `${string}_provider`>;
 type ModelKey = Exclude<keyof ModelConfig, ProviderKey | 'separation_model'>;
 type Choice = [id: string, label: string];
 const options: Record<ModelKey, Choice[]> = {
+  assemblyai_transcription_model: [
+    ['assemblyai-stt-3-7', 'AssemblyAI-STT-3.7'],
+    ['universal-2', 'Universal-2'],
+  ],
   gemini_transcription_model: [
     ['gemini-3.8-flash', 'Gemini 3.8 Flash'],
     ['gemini-4-neon', 'Gemini 4 Neon'],
@@ -58,6 +63,7 @@ const stages = [
 function Picker({ model, value, change }: { model: ModelKey; value: string; change: (value: string) => void }) {
   const field = useId();
   const choices = options[model];
+  const allowCustom = model !== 'assemblyai_transcription_model';
   const matched = choices.some(([id]) => id === value);
   const editing = !matched;
   return <div className="model-picker">
@@ -67,9 +73,9 @@ function Picker({ model, value, change }: { model: ModelKey; value: string; chan
       change(selected === 'custom' ? '' : selected);
     }}>
       {choices.map(([id, label], index) => <option key={id} value={id}>{label}{index === 0 ? ' · Recommended' : ''}</option>)}
-      <option value="custom">Custom model ID…</option>
+      {allowCustom && <option value="custom">Custom model ID…</option>}
     </select>
-    {editing && <label className="custom-model">Custom model ID
+    {allowCustom && editing && <label className="custom-model">Custom model ID
       <input required maxLength={140} autoComplete="off" spellCheck={false} value={value} onChange={e => change(e.target.value)}/>
     </label>}
   </div>;
@@ -101,14 +107,23 @@ export function ModelFields({ value, change }: { value: ModelConfig; change: (mo
       <SeparatorPicker value={value.separation_model} change={model => change({ ...value, separation_model: model })}/>
     </div>
     {stages.map(({ name, icon: Icon, description, provider, ...models }) => {
-      const field = models[value[provider]];
-      function selectProvider(next: InferenceProvider) {
-        change({ ...value, [provider]: next, [field]: value[field].trim() || recommendedModels[field] });
+      const selected = value[provider];
+      const field = selected === 'assemblyai' ? 'assemblyai_transcription_model' : models[selected];
+      function selectProvider(next: TranscriptionProvider) {
+        const previousModel = value[field].trim() || recommendedModels[field];
+        if (provider === 'transcription_provider') {
+          change({ ...value, [field]: previousModel, transcription_provider: next });
+        } else if (next !== 'assemblyai') {
+          change({ ...value, [field]: previousModel, [provider]: next });
+        }
       }
       return <div className="model-row" key={provider}>
         <span className="model-icon"><Icon size={20}/></span>
-        <div className="model-copy"><h3>{name}</h3><p>{description}</p>
-          <label>Provider<select aria-label={`${name} provider`} value={value[provider]} onChange={e => selectProvider(e.target.value as InferenceProvider)}>
+        <div className="model-copy"><h3>{name}</h3><p>{selected === 'assemblyai'
+          ? 'Timed dialogue with speaker labels. STT-3.7 uses Universal-2 for unsupported languages.'
+          : description}</p>
+          <label>Provider<select aria-label={`${name} provider`} value={value[provider]} onChange={e => selectProvider(e.target.value as TranscriptionProvider)}>
+            {provider === 'transcription_provider' && <option value="assemblyai">AssemblyAI</option>}
             <option value="gemini">Gemini</option><option value="open_router">OpenRouter</option>
           </select></label>
         </div>

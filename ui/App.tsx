@@ -248,10 +248,10 @@ function ImportDialog({ request, folders, close, submit }: { request: ImportRequ
 }
 
 function KeysDialog({ close }: { close: () => void }) {
-  const [keys, setKeys] = useState([false, false, false]);
+  const [keys, setKeys] = useState([false, false, false, false]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<Provider>();
-  const [draft, setDraft] = useState<Record<Provider, string>>({ gemini: '', open_router: '', byteplus: '' });
+  const [draft, setDraft] = useState<Record<Provider, string>>({ gemini: '', open_router: '', byteplus: '', assemblyai: '' });
   useEffect(() => { void api.keys().then(setKeys).catch(failure => setError(String(failure))); }, []);
   async function store(provider: Provider, index: number) {
     setBusy(provider); setError('');
@@ -263,7 +263,7 @@ function KeysDialog({ close }: { close: () => void }) {
   }
   return <Modal title="API Keys" close={close}>
     <div className="form"><p>Keys are stored in your operating system’s credential store.</p>
-      {(['gemini', 'open_router', 'byteplus'] as const).map((provider, index) => <form key={provider} className="key-row" onSubmit={e => { e.preventDefault(); void store(provider, index); }}>
+      {(['gemini', 'open_router', 'byteplus', 'assemblyai'] as const).map((provider, index) => <form key={provider} className="key-row" onSubmit={e => { e.preventDefault(); void store(provider, index); }}>
         <label>{providerName[provider]} {keys[index] && <span className="complete-badge">Saved</span>}
           <input type="password" autoComplete="off" placeholder="Enter API key" required value={draft[provider]} onChange={e => setDraft({ ...draft, [provider]: e.target.value })}/>
         </label>
@@ -471,7 +471,7 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
             const selected = match?.voice ?? detail.default_voice;
             const profile = match?.profile === 'masculine' ? 'Masculine voice' : match?.profile === 'feminine' ? 'Feminine voice' : 'Voice profile unclear';
             return <div className="voice-row" key={speaker}>
-              <span className="speaker-preview"><Mic size={18}/><span><strong>{speaker}</strong><small>{profile} · {match?.source === 'manual' ? 'Manual override' : match?.source === 'automatic' ? 'AI matched' : 'Default voice'}</small></span></span>
+              <span className="speaker-preview"><Mic size={18}/><span><strong>{speaker}</strong><small>{profile} · {match?.source === 'manual' ? 'Manual override' : match?.source === 'automatic' ? 'Auto assigned' : 'Default voice'}</small></span></span>
               <div className="casting-controls">
               {speakers.length > 1 && <label>Same speaker as
                 <select aria-label={`Same speaker as for ${speaker}`} value={detail.speaker_links[speaker] ?? ''} disabled={!!busy}

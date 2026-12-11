@@ -82,7 +82,11 @@ pub fn assign(
         let duration = segment.end_ms.saturating_sub(segment.start_ms);
         add_weight(&mut evidence.duration, profile, duration);
         if let Some((name, _, _)) = VOICES.iter().find(|(name, category, _)| {
-            *category == profile && Some(*name) == segment.voice_hint.as_deref()
+            if profile == Unclear {
+                Some(*name) == segment.assigned_voice.as_deref()
+            } else {
+                *category == profile && Some(*name) == segment.voice_hint.as_deref()
+            }
         }) {
             add_weight(&mut evidence.hints, *name, duration);
         }
@@ -102,7 +106,9 @@ pub fn assign(
                     .iter()
                     .enumerate()
                     .filter(|(_, (name, category, _))| {
-                        *category == profile && (!exclude_used || !reserved.contains(name))
+                        (*category == profile
+                            || (profile == Unclear && evidence.hints.contains_key(name)))
+                            && (!exclude_used || !reserved.contains(name))
                     })
                     .max_by_key(|(index, (name, _, _))| {
                         (
@@ -215,6 +221,7 @@ mod tests {
             text: "Hello".into(),
             voice_profile: Some(Masculine),
             voice_hint: Some("Puck".into()),
+            assigned_voice: None,
         }
     }
 

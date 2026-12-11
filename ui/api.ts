@@ -4,8 +4,9 @@ export type Mode = 'automatic' | 'manual';
 export type SoundtrackMode = 'dub_only' | 'preserve';
 export type Appearance = 'light' | 'dark';
 export type InferenceProvider = 'gemini' | 'open_router';
-export type Provider = InferenceProvider | 'byteplus';
-export const providerName: Record<Provider, string> = { gemini: 'Gemini', open_router: 'OpenRouter', byteplus: 'BytePlus ModelArk' };
+export type TranscriptionProvider = InferenceProvider | 'assemblyai';
+export type Provider = TranscriptionProvider | 'byteplus';
+export const providerName: Record<Provider, string> = { gemini: 'Gemini', open_router: 'OpenRouter', byteplus: 'BytePlus ModelArk', assemblyai: 'AssemblyAI' };
 export type Action = 'automatic' | 'separate' | 'transcribe' | 'translate' | 'dub' | 'render';
 export type Stage = 'imported' | 'preparing_soundtrack' | 'separating_soundtrack' | 'soundtrack_ready' | 'extracting' | 'transcribing' | 'transcript_ready' | 'translating' | 'translation_ready' | 'synthesizing' | 'preparing_separator' | 'separating_audio' | 'rendering' | 'complete';
 export interface Progress {
@@ -39,7 +40,8 @@ export interface BatchSnapshot {
 export interface Segment { id: number; start_ms: number; end_ms: number; speaker: string; text: string }
 export interface ModelConfig {
   separation_model: SeparationModel;
-  transcription_provider: InferenceProvider;
+  transcription_provider: TranscriptionProvider;
+  assemblyai_transcription_model: string;
   gemini_transcription_model: string;
   openrouter_transcription_model: string;
   translation_provider: InferenceProvider;
@@ -139,7 +141,7 @@ export const api = {
     onProgress.onmessage = progress;
     return invoke<MdxStatus>('install_mdx', { model, onProgress });
   },
-  keys: () => invoke<[boolean, boolean, boolean]>('key_status'),
+  keys: () => invoke<[boolean, boolean, boolean, boolean]>('key_status'),
   key: (provider: Provider, key: string) => invoke<void>('save_key', { provider, key }),
   reveal: (id?: string) => invoke<void>('reveal_project', { id: id ?? null }),
   preparePreview: (id: string, dubbed: boolean) => invoke<string>('prepare_video_preview', { id, dubbed }),

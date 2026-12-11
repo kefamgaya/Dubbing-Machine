@@ -66,10 +66,12 @@ pub fn report(path: &Path) -> Result<CostReport> {
                 Some(cost) => total.reported_usd += cost,
                 None => total.unknown_requests += 1,
             },
-            Provider::Gemini | Provider::Byteplus => match price(entry.estimated_usd) {
-                Some(cost) => total.estimated_usd += cost,
-                None => total.unknown_requests += 1,
-            },
+            Provider::Gemini | Provider::Byteplus | Provider::Assemblyai => {
+                match price(entry.estimated_usd) {
+                    Some(cost) => total.estimated_usd += cost,
+                    None => total.unknown_requests += 1,
+                }
+            }
         }
     }
     let reported_usd = stages.values().map(|stage| stage.reported_usd).sum();

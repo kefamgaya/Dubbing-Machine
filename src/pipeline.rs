@@ -557,14 +557,20 @@ impl<'a> Job<'a> {
                 storage::copy(&wav, &original)?;
             }
 
-            let total = usize::try_from(project.duration_ms.div_ceil(CHUNK_MS))?;
+            // Keep diarization across longer scenes while bounding request memory.
+            let chunk_ms = if matches!(settings.transcription_provider, Provider::Assemblyai) {
+                15 * 60 * 1000
+            } else {
+                CHUNK_MS
+            };
+            let total = usize::try_from(project.duration_ms.div_ceil(chunk_ms))?;
             let mut transcript = Vec::new();
             self.checkpoint(Stage::Transcribing, 0, total)?;
             for (index, offset) in (0..project.duration_ms)
-                .step_by(CHUNK_MS as usize)
+                .step_by(chunk_ms as usize)
                 .enumerate()
             {
-                let length = (project.duration_ms - offset).min(CHUNK_MS);
+                let length = (project.duration_ms - offset).min(chunk_ms);
                 let key = fingerprint(&(
                     "transcribe-v3",
                     &project.source_language,
@@ -600,6 +606,7 @@ impl<'a> Job<'a> {
                             text: utterance.text.trim().into(),
                             voice_profile: utterance.voice_profile,
                             voice_hint: utterance.voice_hint,
+                            assigned_voice: utterance.assigned_voice,
                         });
                     }
                 }
@@ -636,6 +643,9 @@ impl<'a> Job<'a> {
                     match settings.translation_provider {
                         Provider::Gemini => "translation-gemini",
                         Provider::OpenRouter => "translation-request",
+                        Provider::Assemblyai => {
+                            anyhow::bail!("AssemblyAI is available for transcription")
+                        }
                         Provider::Byteplus => {
                             anyhow::bail!("BytePlus is available for soundtrack separation")
                         }

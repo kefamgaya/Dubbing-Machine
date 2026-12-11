@@ -39,6 +39,7 @@ impl SpeechInput {
                 &fingerprint,
                 settings.speech_model(),
             ))?,
+            Provider::Assemblyai => anyhow::bail!("AssemblyAI is available for transcription"),
             Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
         };
         Ok(Self {

@@ -18,6 +18,7 @@ pub enum Provider {
     Gemini,
     OpenRouter,
     Byteplus,
+    Assemblyai,
 }
 
 impl Provider {
@@ -26,6 +27,7 @@ impl Provider {
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
             Self::Byteplus => "byteplus",
+            Self::Assemblyai => "assemblyai",
         }
     }
 
@@ -34,6 +36,7 @@ impl Provider {
             Self::Gemini => "Gemini",
             Self::OpenRouter => "OpenRouter",
             Self::Byteplus => "BytePlus",
+            Self::Assemblyai => "AssemblyAI",
         }
     }
 
@@ -62,10 +65,14 @@ impl Provider {
     }
 }
 
+pub const ASSEMBLYAI_MODEL: &str = "assemblyai-stt-3-7";
+pub const ASSEMBLYAI_UNIVERSAL_2: &str = "universal-2";
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub transcription_provider: Provider,
+    pub assemblyai_transcription_model: String,
     pub gemini_transcription_model: String,
     pub openrouter_transcription_model: String,
     pub translation_provider: Provider,
@@ -85,7 +92,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            transcription_provider: Provider::Gemini,
+            transcription_provider: Provider::Assemblyai,
+            assemblyai_transcription_model: ASSEMBLYAI_MODEL.into(),
             gemini_transcription_model: "gemini-3.8-flash".into(),
             openrouter_transcription_model: "google/gemini-3.8-flash".into(),
             translation_provider: Provider::OpenRouter,
@@ -150,6 +158,7 @@ impl BanditDevice {
 impl Settings {
     pub fn transcription_model(&self) -> &str {
         match self.transcription_provider {
+            Provider::Assemblyai => &self.assemblyai_transcription_model,
             Provider::Gemini => &self.gemini_transcription_model,
             Provider::OpenRouter => &self.openrouter_transcription_model,
             Provider::Byteplus => "",
@@ -159,7 +168,7 @@ impl Settings {
         match self.translation_provider {
             Provider::Gemini => &self.gemini_translation_model,
             Provider::OpenRouter => &self.translation_model,
-            Provider::Byteplus => "",
+            Provider::Byteplus | Provider::Assemblyai => "",
         }
     }
 
@@ -167,7 +176,7 @@ impl Settings {
         match self.speech_provider {
             Provider::Gemini => &self.speech_model,
             Provider::OpenRouter => &self.openrouter_speech_model,
-            Provider::Byteplus => "",
+            Provider::Byteplus | Provider::Assemblyai => "",
         }
     }
 }
@@ -189,6 +198,8 @@ pub struct Utterance {
     pub voice_profile: Option<crate::voice::VoiceProfile>,
     #[serde(default)]
     pub voice_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_voice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,6 +489,20 @@ impl InferenceEngine for CloudInference<'_> {
         language: &str,
         length_ms: u64,
     ) -> Result<Inference<Vec<Utterance>>> {
+        if matches!(self.settings.transcription_provider, Provider::Assemblyai) {
+            ensure!(
+                !self.offline,
+                "AssemblyAI requires internet for transcription"
+            );
+            return crate::assemblyai::transcribe(
+                &self.client,
+                self.project.as_deref(),
+                self.settings.transcription_model(),
+                wav,
+                language,
+            )
+            .await;
+        }
         #[derive(Deserialize)]
         struct Transcript {
             segments: Vec<Utterance>,
@@ -518,6 +543,7 @@ impl InferenceEngine for CloudInference<'_> {
                 {"type": "input_audio", "input_audio": {"format": "wav", "data": audio}}
             ]}]), Some(json!({"type": "json_schema", "json_schema": {"name": "transcript", "strict": true, "schema": schema}}))).await?,
             Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
+            Provider::Assemblyai => anyhow::bail!("AssemblyAI is available for transcription"),
         };
         let transcript =
             serde_json::from_str::<Transcript>(&result.data).context("Invalid transcription JSON");
@@ -560,6 +586,7 @@ impl InferenceEngine for CloudInference<'_> {
                 .await?
             }
             Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
+            Provider::Assemblyai => anyhow::bail!("AssemblyAI is available for transcription"),
         };
         completed(
             (|| {
@@ -582,6 +609,7 @@ impl InferenceEngine for CloudInference<'_> {
                 return self.openrouter_speech(model, text, language, voice).await;
             }
             Provider::Byteplus => anyhow::bail!("BytePlus is available for soundtrack separation"),
+            Provider::Assemblyai => anyhow::bail!("AssemblyAI is available for transcription"),
             Provider::Gemini => {}
         }
         let provider = Provider::Gemini;

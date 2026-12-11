@@ -190,6 +190,7 @@ impl InferenceEngine for Fixture {
                     text: text.into(),
                     voice_profile: Some(profile),
                     voice_hint: Some(voice.into()),
+                    assigned_voice: None,
                 },
             )
             .into(),

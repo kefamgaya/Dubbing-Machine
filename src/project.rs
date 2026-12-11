@@ -45,6 +45,8 @@ pub struct Segment {
     pub voice_profile: Option<crate::voice::VoiceProfile>,
     #[serde(default)]
     pub voice_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_voice: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

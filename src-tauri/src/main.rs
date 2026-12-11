@@ -126,6 +126,7 @@ struct ProjectPreferences {
 struct ModelConfig {
     separation_model: Option<SeparationModel>,
     transcription_provider: Provider,
+    assemblyai_transcription_model: String,
     gemini_transcription_model: String,
     openrouter_transcription_model: String,
     translation_provider: Provider,
@@ -150,6 +151,7 @@ impl ModelConfig {
         Self {
             separation_model: Some(settings.separation_model),
             transcription_provider: settings.transcription_provider,
+            assemblyai_transcription_model: settings.assemblyai_transcription_model.clone(),
             gemini_transcription_model: settings.gemini_transcription_model.clone(),
             openrouter_transcription_model: settings.openrouter_transcription_model.clone(),
             translation_provider: settings.translation_provider,
@@ -177,6 +179,12 @@ impl ModelConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:".contains(&byte))
         };
+        use dubbing_machine::providers::{ASSEMBLYAI_MODEL, ASSEMBLYAI_UNIVERSAL_2};
+        ensure!(
+            !matches!(self.translation_provider, Provider::Assemblyai)
+                && !matches!(self.speech_provider, Provider::Assemblyai),
+            "Choose AssemblyAI under transcription"
+        );
         for (provider, gemini_model, router_model) in [
             (
                 self.transcription_provider,
@@ -203,6 +211,13 @@ impl ModelConfig {
                     router(router_model),
                     "Enter OpenRouter model IDs in provider/model format"
                 ),
+                Provider::Assemblyai => ensure!(
+                    matches!(
+                        self.assemblyai_transcription_model.as_str(),
+                        ASSEMBLYAI_MODEL | ASSEMBLYAI_UNIVERSAL_2
+                    ),
+                    "Choose AssemblyAI-STT-3.7 or Universal-2 for transcription"
+                ),
                 Provider::Byteplus => anyhow::bail!("Choose BytePlus under audio separation"),
             }
         }
@@ -210,6 +225,7 @@ impl ModelConfig {
             settings.separation_model = model;
         }
         settings.transcription_provider = self.transcription_provider;
+        settings.assemblyai_transcription_model = self.assemblyai_transcription_model;
         settings.gemini_transcription_model = self.gemini_transcription_model;
         settings.openrouter_transcription_model = self.openrouter_transcription_model;
         settings.translation_provider = self.translation_provider;
@@ -1009,9 +1025,15 @@ async fn install_mdx(
 }
 
 #[tauri::command]
-async fn key_status() -> Ipc<[bool; 3]> {
+async fn key_status() -> Ipc<[bool; 4]> {
     tauri::async_runtime::spawn_blocking(|| {
-        [Provider::Gemini, Provider::OpenRouter, Provider::Byteplus].map(Provider::has_key)
+        [
+            Provider::Gemini,
+            Provider::OpenRouter,
+            Provider::Byteplus,
+            Provider::Assemblyai,
+        ]
+        .map(Provider::has_key)
     })
     .await
     .map_err(|error| error.to_string())

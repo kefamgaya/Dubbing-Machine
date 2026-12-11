@@ -25,12 +25,16 @@ Open the Windows installer or the macOS disk image. On Linux, make the extracted
 
 ## Dub your first video
 
-1. Open **API Keys** and save your Gemini and OpenRouter keys. Dubbing Machine keeps keys in your OS credential store.
+1. Open **API Keys** and save your AssemblyAI, Gemini, and OpenRouter keys. Dubbing Machine keeps keys in your OS credential store.
 2. Choose or drop a video on **Home**. Name the project and pick the source and target languages.
 3. Leave **Export audio** set to **Dub only · mute original audio**. Choose **Automatic** to transcribe the video, translate the dialogue into Swahili, and generate voices for each speaker. Choose **Step by step** to review or edit the transcript and translation between stages.
 4. Preview the result and choose **Export MP4**. The project also saves the original and translated SRT subtitle files.
 
 FFmpeg and FFprobe are selected from PATH when available. Otherwise, the app downloads and verifies both tools on first use. It checks managed installations for updates and keeps the working version if an update fails.
+
+### Choose a transcription model
+
+New setups use **AssemblyAI-STT-3.7** with Universal-2 fallback for source languages outside STT-3.7's coverage. Add an **AssemblyAI** key in **API Keys**. Choose **Universal-2** in **Settings → Providers and models** to use it for every source language. The project's **Models** panel can override these choices. For a previously transcribed project, check **Refresh saved dialogue with selected models** before running transcription again. Speaker labels are consistent within each audio chunk. Use **Same speaker as** to link returning speakers across chunks. [AssemblyAI model guide](https://www.assemblyai.com/blog/assemblyai-stt-3-7-research)
 
 ### Add your own soundtrack
 
@@ -62,16 +66,16 @@ Open **Projects → Batch dubbing** to select a local folder of video files or q
 
 ### Voices and models
 
-During transcription, AI suggests a Gemini voice for each detected speaker using audible cues such as masculine or feminine vocal presentation. Unclear matches use the fallback voice. Open **Voices** to review matches or override them. Older transcripts can gain voice suggestions by enabling **Refresh saved dialogue with selected models** and running **Transcribe** again.
+AssemblyAI labels speakers from the audio, and Dubbing Machine assigns distinct voices from its catalog. Gemini and OpenRouter can also suggest voices using audible cues. Open **Voices** to review or change the assignments.
 
 | Stage | Default | Provider |
 | --- | --- | --- |
 | Audio separation | BandIt v2 | Local |
-| Transcription and voice matching | Gemini 3.8 Flash | Gemini |
+| Transcription and speaker labels | AssemblyAI-STT-3.7 | AssemblyAI |
 | Translation | Gemini 4 Neon | OpenRouter |
 | Speech generation | Gemini 3.8 Flash TTS | Gemini |
 
-Choose Gemini or OpenRouter and a model independently for transcription, translation, and speech generation in **Settings**. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. For a recurring speaker in different audio chunks, choose **Voices → Same speaker as** and select the original speaker. Linked labels follow that speaker’s casting. Choose **Independent speaker** to restore a separate voice.
+Choose AssemblyAI, Gemini, or OpenRouter for transcription. Translation and speech generation each have their own Gemini and OpenRouter settings. Open **Models** in a project to override those choices for that video. If you enter a custom OpenRouter speech model, use one that accepts your selected speaker voices and returns WAV audio. For a recurring speaker in different audio chunks, choose **Voices → Same speaker as** and select the original speaker. Linked labels follow that speaker’s casting. Choose **Independent speaker** to restore a separate voice.
 
 In **Translation**, edit the wording or the start and end times in seconds. An edited script or a casting change marks affected takes **Voice outdated**. Choose **Regenerate this line** to request a new take for that line. Its play button previews the timing used in the final mix, and **Export speed** shows how much the voice is accelerated to fit. Timing-only edits retain the translation and let you preview the same take in its new slot. Choose **Re-render** when the voices are ready.
 
