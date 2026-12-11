@@ -33,10 +33,12 @@ pub fn project_space(
     let pcm = duration.saturating_mul(192); // 48 kHz, stereo, signed 16-bit
     let source_bytes = fs::metadata(path.join(&project.original))?.len();
     let silent = path.join("audio/no-source-audio").is_file();
-    let skip = silent
+    let dub_only = project.soundtrack_mode == SoundtrackMode::DubOnly;
+    let skip = dub_only
+        || silent
         || lines.is_some_and(<[Segment]>::is_empty)
         || path.join("audio/background.wav").is_file();
-    let saved = saved_layers(path, model);
+    let saved = (!skip).then(|| saved_layers(path, model)).flatten();
     let mut new_stems = 0u64;
     if !skip {
         match &saved {
@@ -101,7 +103,7 @@ pub fn project_space(
     let aligned = slot_ms.saturating_mul(96); // mono, 48 kHz
     // Allow for the encoded audio and a second MP4 during atomic publication.
     let export = source_bytes.saturating_add(duration.saturating_mul(32));
-    let scratch_bed = if skip && !silent { pcm } else { 0 };
+    let scratch_bed = if skip && !silent && !dub_only { pcm } else { 0 };
     let render_bytes = build_stems.max(
         dialogue_peak
             .saturating_add(transcript_audio)

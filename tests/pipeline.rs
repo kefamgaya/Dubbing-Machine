@@ -67,23 +67,7 @@ fn save_fixture_stems(project: &std::path::Path, legacy: bool) -> Result<()> {
 /// Checks that an export replaced the original voice everywhere and kept the
 /// music and effects under the generated dialogue.
 fn assert_dubbed_mix(export: &std::path::Path) -> Result<()> {
-    let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(export)
-        .args([
-            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
-        ])
-        .output()?;
-    ensure!(
-        raw.status.success(),
-        "{}",
-        String::from_utf8_lossy(&raw.stderr)
-    );
-    let samples: Vec<_> = raw
-        .stdout
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
+    let samples = read_export_audio(export)?;
     let pause = &samples[4800..9600];
     let line_and_effect = &samples[28_800..33_600];
     assert!(
@@ -108,6 +92,26 @@ fn assert_dubbed_mix(export: &std::path::Path) -> Result<()> {
         "generated dialogue"
     );
     Ok(())
+}
+
+fn read_export_audio(export: &std::path::Path) -> Result<Vec<i16>> {
+    let raw = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(export)
+        .args([
+            "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+        ])
+        .output()?;
+    ensure!(
+        raw.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raw.stderr)
+    );
+    Ok(raw
+        .stdout
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect())
 }
 
 fn tone_at(samples: &[i16], frequency: f32) -> f32 {
@@ -583,6 +587,133 @@ async fn verify_editor_workflow(
     .unwrap_err();
     assert!(error.to_string().contains("project drive"));
     assert_eq!(speech_calls + 1, inference.speech.get());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dub_only_ignores_all_source_audio_and_remixes_saved_voices() -> Result<()> {
+    use project::SoundtrackMode;
+    let temp = tempfile::tempdir()?;
+    let video = temp.path().join("original.mp4");
+    let music = temp.path().join("music.wav");
+    let media = MediaTools::system().await?;
+    let ffmpeg = |args: &[&str], out: &std::path::Path| -> Result<()> {
+        let result = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin"])
+            .args(args)
+            .arg(out)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok(())
+    };
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x96:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.13*sin(2*PI*300*t)+0.13*sin(2*PI*500*t)+0.13*sin(2*PI*900*t)",
+            "-t",
+            "2.4",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ],
+        &video,
+    )?;
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=600:sample_rate=48000:duration=0.5",
+        ],
+        &music,
+    )?;
+    let dir = project::import(
+        &media,
+        temp.path(),
+        "Dub Only",
+        &video,
+        "English",
+        "Swahili",
+    )
+    .await?;
+    assert_eq!(
+        project::open(&dir)?.soundtrack_mode,
+        SoundtrackMode::Preserve
+    );
+    project::set_soundtrack_mode(&dir, SoundtrackMode::DubOnly)?;
+    fs::write(
+        dir.join("audio/background.wav"),
+        b"An old soundtrack that Dub Only must ignore",
+    )?;
+    let settings = Settings {
+        separation_model: dubbing_machine::providers::SeparationModel::SeedAudio,
+        ..Settings::default()
+    };
+    let estimate =
+        pipeline::project_space(&dir, &project::open(&dir)?, settings.separation_model, None)?;
+    assert_eq!(estimate.separation_bytes, 0);
+    let inference = Fixture::default();
+    inference.translations.set(2);
+    pipeline::run(
+        &dir,
+        &settings,
+        &inference,
+        RunMode::Through(Through::Export),
+        Some(&media),
+    )
+    .await?;
+    assert_eq!(inference.transcriptions.get(), 1);
+    assert_eq!(inference.translations.get(), 4);
+    assert_eq!(*inference.voice_names.borrow(), ["Puck", "Aoede"]);
+    assert!(!dir.join("audio/seed-audio-1-5").exists());
+
+    let export = dir.join("exports/dubbed.mp4");
+    let audio = read_export_audio(&export)?;
+    fn pause(samples: &[i16]) -> &[i16] {
+        &samples[4800..9600]
+    }
+    for hz in [300., 500., 900.] {
+        assert!(
+            tone_at(pause(&audio), hz) < 20.0,
+            "The original audio leaked at {hz} Hz"
+        );
+    }
+    assert!(tone_at(&audio[28_800..33_600], 240.) > 700.0);
+    assert!(pause(&audio).iter().all(|s| s.abs() < 5));
+    project::set_background_music(&dir, Some(&media), Some(&music)).await?;
+    let progress: Progress = storage::load(&dir.join("progress.json"))?;
+    assert_ne!(progress.stage, Stage::Complete);
+    fs::remove_file(&music)?;
+    pipeline::render_with_settings(&dir, &media, &settings).await?;
+    let mixed = read_export_audio(&export)?;
+    for start in [0.1, 0.9, 2.15] {
+        let i = (start * 48_000.0) as usize;
+        assert!(
+            tone_at(&mixed[i..i + 4800], 600.) > 300.0,
+            "Custom music missing at {start}s"
+        );
+    }
+    assert!(tone_at(&mixed[28_800..33_600], 240.) > 700.0);
+    assert!(tone_at(pause(&mixed), 300.) < 20.0);
+    project::set_background_music(&dir, None, None).await?;
+    pipeline::render_with_settings(&dir, &media, &settings).await?;
+    assert!(
+        pause(&read_export_audio(&export)?)
+            .iter()
+            .all(|s| s.abs() < 5)
+    );
+    assert_eq!(inference.speech.get(), 2);
     Ok(())
 }
 

@@ -20,7 +20,19 @@ pub struct Project {
     pub duration_ms: u64,
     pub source_language: String,
     pub target_language: String,
+    #[serde(default)]
+    pub soundtrack_mode: SoundtrackMode,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundtrackMode {
+    #[default]
+    Preserve,
+    DubOnly,
+}
+
+pub const CUSTOM_MUSIC: &str = "audio/custom-music.wav";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Segment {
@@ -101,7 +113,7 @@ pub async fn import(
         source,
         source_language,
         target_language,
-        |_| Ok(()),
+        |_, _| Ok(()),
     )
     .await
 }
@@ -113,7 +125,7 @@ pub async fn import_with_metadata(
     source: &Path,
     source_language: &str,
     target_language: &str,
-    write_metadata: impl FnOnce(&Path) -> Result<()> + Send,
+    write_metadata: impl FnOnce(&Path, &mut Project) -> Result<()> + Send,
 ) -> Result<PathBuf> {
     validate_project_name(name)?;
     ensure!(
@@ -157,22 +169,21 @@ pub async fn import_with_metadata(
     if !media::has_audio(tools, &copied_source).await? {
         storage::atomic_write(&path.join("audio/no-source-audio"), |_| Ok(()))?;
     }
-    storage::save(
-        &path.join("project.json"),
-        &Project {
-            schema_version: 1,
-            name: name.into(),
-            original,
-            duration_ms,
-            source_language: source_language.into(),
-            target_language: target_language.into(),
-        },
-    )?;
+    let mut record = Project {
+        schema_version: 1,
+        name: name.into(),
+        original,
+        duration_ms,
+        source_language: source_language.into(),
+        target_language: target_language.into(),
+        soundtrack_mode: SoundtrackMode::Preserve,
+    };
+    write_metadata(path, &mut record)?;
+    storage::save(&path.join("project.json"), &record)?;
     storage::save(&path.join("progress.json"), &Progress::default())?;
     storage::save(&path.join("speakers.json"), &Speakers::default())?;
     storage::save(&path.join("translation.json"), &Translation::default())?;
     storage::save(&path.join("usage.json"), &BTreeMap::<String, Usage>::new())?;
-    write_metadata(path)?;
     fs::rename(path, &destination)?;
     Ok(destination)
 }
@@ -190,6 +201,78 @@ pub fn open(path: &Path) -> Result<Project> {
     );
     ensure!(project.duration_ms > 0, "Invalid video duration");
     Ok(project)
+}
+
+pub fn set_soundtrack_mode(path: &Path, mode: SoundtrackMode) -> Result<()> {
+    let _lock = lock(path)?;
+    let mut project = open(path)?;
+    if project.soundtrack_mode == mode {
+        return Ok(());
+    }
+    invalidate_soundtrack(path, &project)?;
+    project.soundtrack_mode = mode;
+    storage::save(&path.join("project.json"), &project)
+}
+
+pub async fn set_background_music(
+    path: &Path,
+    tools: Option<&MediaTools>,
+    source: Option<&Path>,
+) -> Result<()> {
+    let _lock = lock(path)?;
+    let project = open(path)?;
+    ensure!(
+        project.soundtrack_mode == SoundtrackMode::DubOnly,
+        "Choose Dub only to add your own background music"
+    );
+    let music = path.join(CUSTOM_MUSIC);
+    if let Some(source) = source {
+        ensure!(
+            source.is_absolute() && source.is_file(),
+            "Choose a local audio file"
+        );
+        ensure!(
+            fs2::available_space(path)?
+                >= project.duration_ms.saturating_mul(384).saturating_add(4096),
+            "Free up space on the project drive to prepare the music"
+        );
+        let scratch = tempfile::tempdir_in(path.join("audio"))?;
+        let ready = scratch.path().join("music.wav");
+        media::prepare_music(
+            tools.context("FFmpeg is required to prepare background music")?,
+            source,
+            &ready,
+            project.duration_ms,
+        )
+        .await?;
+        invalidate_soundtrack(path, &project)?;
+        storage::copy(&ready, &music)?;
+    } else if music.try_exists()? {
+        invalidate_soundtrack(path, &project)?;
+        fs::remove_file(music)?;
+    }
+    Ok(())
+}
+
+fn invalidate_soundtrack(path: &Path, project: &Project) -> Result<()> {
+    let file = path.join("transcript.json");
+    let mut progress = Progress::default();
+    if file.is_file() || path.join("transcript.json.bak").is_file() {
+        let mut lines: Vec<Segment> = storage::load(&file)?;
+        validate_transcript(&mut lines, project.duration_ms)?;
+        let translation = storage::load_or_default(&path.join("translation.json"))?;
+        let translated = lines.iter().all(|line| {
+            crate::pipeline::current_translation(project, line, &translation).is_some()
+        });
+        progress.stage = if translated {
+            Stage::TranslationReady
+        } else {
+            Stage::TranscriptReady
+        };
+        progress.completed = lines.len();
+        progress.total = lines.len();
+    }
+    storage::save(&path.join("progress.json"), &progress)
 }
 
 pub fn lock(root: &Path) -> Result<File> {

@@ -96,7 +96,9 @@ export function Timeline({ detail, clock, source, playing, separating, separator
   const color = (speaker: string) => speakerColors[speakers.indexOf(speaker) % speakerColors.length];
   const clips = transcript?.filter(line => detail.clips[line.id]?.speed != null) ?? [];
   const speechOnly = !!layers?.dialogue_only;
-  const layerEmpty = detail.soundtrack === 'provided' ? 'Using your supplied music-and-effects track'
+  const dubOnly = detail.soundtrack_mode === 'dub_only';
+  const layerEmpty = dubOnly ? 'Add background music in Dubbing'
+    : detail.soundtrack === 'provided' ? 'Using your supplied music-and-effects track'
     : detail.soundtrack === 'original' ? 'No dialogue to separate'
     : separating ? `Separating with ${separator}…` : 'Run “Separate vocals” to create this layer';
 
@@ -138,19 +140,20 @@ export function Timeline({ detail, clock, source, playing, separating, separator
         : <span className="lane-empty">No speech to replace</span>,
     },
     {
-      id: 'background', name: 'Music & FX', icon: Music, solo: layers?.background ? 'background' : null,
-      soloLabel: speechOnly ? 'soundtrack kept under the dub' : 'music and effects',
+      id: 'background', name: dubOnly ? 'Music' : 'Music & FX', icon: Music, solo: layers?.background ? 'background' : null,
+      soloLabel: dubOnly ? 'custom background music' : speechOnly ? 'soundtrack kept under the dub' : 'music and effects',
       content: layers?.background ? <div className="clip layer-clip background" style={{ left: 0, width: '100%' }}
         title={speechOnly ? 'Music, effects and every voice outside the dialogue lines' : undefined}>
-        <span>{speechOnly ? 'Music, effects & other voices' : 'Music & effects'} · {separator}</span></div>
+        <span>{dubOnly ? 'Custom background music' : `${speechOnly ? 'Music, effects & other voices' : 'Music & effects'} · ${separator}`}</span></div>
         : <span className="lane-empty">{layerEmpty}</span>,
     },
   ];
 
+  const visibleTracks = dubOnly ? tracks.filter(track => track.id !== 'vocals') : tracks;
   return <section className="timeline" aria-label="Timeline">
     <div className="track-heads">
       <div className="timeline-corner"><span ref={readout}>00:00.0</span></div>
-      {tracks.map(({ id, name, icon: Icon, solo: layer, soloLabel }) => {
+      {visibleTracks.map(({ id, name, icon: Icon, solo: layer, soloLabel }) => {
         const active = !!layer && source === layer;
         return <div className={`track-head ${active ? 'is-active' : ''}`} key={id}>
           <Icon size={14}/><span>{name}</span>
@@ -165,7 +168,7 @@ export function Timeline({ detail, clock, source, playing, separating, separator
     </div>
     <div className="lanes" ref={lanes} onPointerDown={scrubStart} onPointerMove={scrubMove} onPointerUp={scrubEnd} onPointerCancel={scrubEnd}>
       <div className="ruler">{ticks.map(tick => <span key={tick} style={{ left: at(tick * 1000) }}>{format(tick)}</span>)}</div>
-      {tracks.map(track => <div className="lane" key={track.id}>{track.content}</div>)}
+      {visibleTracks.map(track => <div className="lane" key={track.id}>{track.content}</div>)}
       <div className="playhead-line" ref={playhead} aria-hidden="true"/>
     </div>
   </section>;

@@ -17,7 +17,7 @@ import { Monitor, type MonitorController, type MonitorRequest, type Source } fro
 import { Timeline, createClock } from './Timeline';
 import { PipelineSteps } from './Pipeline';
 import { LineEditor, DriveSpace } from './LineEditor';
-import { api, asset, duration, providerName, separatorName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type MdxModel, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type Summary, type UpdateStatus } from './api';
+import { api, asset, duration, providerName, separatorName, title, usd, type Action, type Appearance, type DeletedProject, type Detail, type ImportRequest, type MdxModel, type Mode, type ModelConfig, type Preferences, type Provider, type SeparationModel, type SoundtrackMode, type Summary, type UpdateStatus } from './api';
 
 const logo = new URL('./logo.png', import.meta.url).href;
 
@@ -211,6 +211,17 @@ function ProjectActions({ project, folders, running, close, onChanged, openCopy 
   </Modal>;
 }
 
+function SoundtrackPicker({ value, change, disabled }: {
+  value: SoundtrackMode; change: (value: SoundtrackMode) => void; disabled?: boolean;
+}) {
+  return <label className="soundtrack-mode">Export audio
+    <select value={value} disabled={disabled} onChange={event => change(event.target.value as SoundtrackMode)}>
+      <option value="dub_only">Dub only · mute original audio</option>
+      <option value="preserve">Dub + original music and effects</option>
+    </select>
+  </label>;
+}
+
 function ImportDialog({ request, folders, close, submit }: { request: ImportRequest; folders: string[]; close: () => void; submit: (value: ImportRequest) => Promise<void> }) {
   const [draft, setDraft] = useState(request);
   const [loading, setLoading] = useState(false);
@@ -228,6 +239,7 @@ function ImportDialog({ request, folders, close, submit }: { request: ImportRequ
       </select></label>}
       <div className="form-grid"><label>Source language<input required value={draft.source_language} onChange={e => setDraft({ ...draft, source_language: e.target.value })}/></label>
       <label>Target language<input required value={draft.target_language} onChange={e => setDraft({ ...draft, target_language: e.target.value })}/></label></div>
+      <SoundtrackPicker value={draft.soundtrack_mode} change={soundtrack_mode => setDraft({ ...draft, soundtrack_mode })} disabled={loading}/>
       <div className="field-label">Dubbing workflow<ModeSwitch mode={draft.workflow} change={workflow => setDraft({ ...draft, workflow })}/></div>
       {error && <div className="error" role="alert">{error}</div>}
       <div className="form-actions"><button type="button" className="button secondary" disabled={loading} onClick={close}>Cancel</button><button className="button primary" disabled={loading}>{loading ? <LoaderCircle size={19} className="spin"/> : <Plus size={19}/>} {loading ? 'Preparing video…' : 'Import video'}</button></div>
@@ -305,6 +317,7 @@ const soundtrackCopy: Record<Detail['soundtrack'], string> = {
   separated: 'Voices are split from the music and effects. After transcription, only speech in dialogue lines is replaced.',
   provided: 'Your music-and-effects track plays under the new voices.',
   original: 'No dialogue was found, so the original audio is kept.',
+  dub_only: 'The export plays the new voices and any music you add.',
 };
 
 function Workspace({ detail, busy, back, run, regenerate, setMode, update, reveal, exportVideo, openSoundtrackSettings, openKeys }: {
@@ -329,6 +342,8 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
   const [models, setModels] = useState(false);
   const [refresh, setRefresh] = useState(false);
   const [savingSeparator, setSavingSeparator] = useState(false);
+  const [savingSoundtrack, setSavingSoundtrack] = useState(false);
+  const [soundtrackFailure, setSoundtrackFailure] = useState('');
   const nonce = useRef(0);
   const clip = useRef<HTMLAudioElement | null>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -337,12 +352,14 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
   const soundtrackStage = ['preparing_soundtrack', 'separating_soundtrack', 'preparing_separator', 'separating_audio'].includes(progress.stage);
   const usesSeedAudio = detail.models.separation_model === 'seed_audio';
   const usesBandit = detail.models.separation_model === 'bandit';
-  const workflowLocked = !!busy || savingSeparator;
+  const workflowLocked = !!busy || savingSeparator || savingSoundtrack;
+  const dubOnly = detail.soundtrack_mode === 'dub_only';
   const soundtrackError = !busy && soundtrackStage ? progress.last_error : null;
   const seedCopyrightFlag = usesSeedAudio && !!soundtrackError
     && soundtrackError.includes('[OutputAudioSensitiveContentDetected.PolicyViolation]');
   const manual = summary.workflow === 'manual';
-  const retry: Action = soundtrackError && detail.can_render_saved ? 'render' : manual
+  const retry: Action = dubOnly && progress.stage === 'rendering' && detail.can_render_saved ? 'render'
+    : soundtrackError && detail.can_render_saved ? 'render' : manual
     ? ({ preparing_soundtrack: 'separate', separating_soundtrack: 'separate', extracting: 'transcribe', transcribing: 'transcribe',
       translating: 'translate', synthesizing: 'dub', rendering: 'dub', preparing_separator: 'dub', separating_audio: 'dub' } as Partial<Record<string, Action>>)[progress.stage] ?? 'automatic'
     : 'automatic';
@@ -407,6 +424,28 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
     setSavingSeparator(true);
     try { await update(api.separator(summary.id, model)); } finally { setSavingSeparator(false); }
   }
+  async function changeSoundtrack(mode: SoundtrackMode) {
+    setSavingSoundtrack(true);
+    setSoundtrackFailure('');
+    try {
+      const saved = await api.soundtrackMode(summary.id, mode);
+      await update(Promise.resolve(saved));
+    }
+    catch (error) { setSoundtrackFailure(String(error)); }
+    finally { setSavingSoundtrack(false); }
+  }
+  async function changeMusic(remove = false) {
+    setSavingSoundtrack(true);
+    setSoundtrackFailure('');
+    try {
+      const source = remove ? null : await open({ title: 'Choose background music',
+        filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'aiff', 'aif', 'wma'] }] });
+      if (!remove && typeof source !== 'string') return;
+      const saved = await api.backgroundMusic(summary.id, source);
+      await update(Promise.resolve(saved));
+    } catch (error) { setSoundtrackFailure(String(error)); }
+    finally { setSavingSoundtrack(false); }
+  }
   const refreshable = (action: Action) => action === 'automatic' || action === 'transcribe' || action === 'translate';
 
   return <main className="workspace editor">
@@ -419,7 +458,7 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
       {busy && <span className="heading-status" role="status"><LoaderCircle className="spin" size={13}/> {title[progress.stage]}{percent !== null ? ` · ${percent}%` : ''}</span>}
       <div className="heading-actions">
         <button className="button secondary" onClick={reveal}><FolderOpen size={16}/> Folder</button>
-        <button className="button primary" onClick={exportVideo} disabled={!detail.export || !!busy || progress.stage !== 'complete'}><ArrowDownToLine size={16}/> Export MP4</button>
+        <button className="button primary" onClick={exportVideo} disabled={!detail.export || workflowLocked || progress.stage !== 'complete'}><ArrowDownToLine size={16}/> Export MP4</button>
       </div>
     </header>
     <div className="editor-panels">
@@ -489,10 +528,19 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
           <div className="soundtrack-summary">
             <Layers size={17} aria-hidden="true"/>
             <div>
-              <SeparatorPicker value={detail.models.separation_model} change={model => void chooseSeparator(model)} disabled={workflowLocked}/>
+              <SoundtrackPicker value={detail.soundtrack_mode} change={mode => void changeSoundtrack(mode)} disabled={workflowLocked}/>
+              {!dubOnly && <SeparatorPicker value={detail.models.separation_model} change={model => void chooseSeparator(model)} disabled={workflowLocked}/>}
               <p>{usesSeedAudio && detail.soundtrack === 'automatic' ? 'Sends the source audio to BytePlus for paid separation.'
                 : detail.soundtrack === 'separated' && detail.layers?.dialogue_only ? 'Only speech in dialogue lines is replaced. Music, effects, laughter and songs between lines stay.'
                 : soundtrackCopy[detail.soundtrack]}</p>
+              {dubOnly && <div className="background-music">
+                {detail.has_background_music && <p>Custom music added. Short tracks loop to fill the video.</p>}
+                <button className="text-button" disabled={workflowLocked} onClick={() => void changeMusic()}>
+                  {savingSoundtrack ? 'Working…' : detail.has_background_music ? 'Replace music' : 'Add background music'}
+                </button>
+                {detail.has_background_music && <button className="text-button" disabled={workflowLocked} onClick={() => void changeMusic(true)}>Remove music</button>}
+              </div>}
+              {soundtrackFailure && <p className="error" role="alert">{soundtrackFailure}</p>}
               {detail.soundtrack === 'automatic' && <button className="text-button" onClick={usesSeedAudio ? openKeys : openSoundtrackSettings}>
                 {usesSeedAudio ? 'Manage BytePlus key' : usesBandit ? 'BandIt setup' : 'MDX-Net setup'} <ArrowRight size={13}/>
               </button>}
@@ -504,14 +552,14 @@ function Workspace({ detail, busy, back, run, regenerate, setMode, update, revea
           </button>}
           <PipelineSteps detail={detail} busy={!!busy} locked={workflowLocked} manual={manual} retry={retry}
             run={action => run(action, refreshable(action) ? refresh : false)}/>
-          {seedCopyrightFlag && <div className="soundtrack-error">
+          {!dubOnly && seedCopyrightFlag && <div className="soundtrack-error">
             <p role="alert">BytePlus flagged the separated audio for a possible copyright restriction. {detail.can_render_saved ? 'Your dubbed voices are saved.' : ''}</p>
             <button className="button secondary" disabled={workflowLocked} onClick={() => void chooseSeparator('bandit')}>Switch to BandIt</button>
           </div>}
           {transcript !== null && <label className="refresh-control"><input type="checkbox" disabled={!!busy} checked={refresh} onChange={event => setRefresh(event.target.checked)}/> Refresh saved dialogue with selected models</label>}
           {!manual && detail.can_render_saved && detail.soundtrack !== 'automatic' && !soundtrackError &&
             <button className="text-button offline-action" disabled={workflowLocked} onClick={() => run('render', false)}>Re-render saved audio</button>}
-          <DriveSpace space={detail.space}/>
+          <DriveSpace space={detail.space} includeSeparation={!dubOnly}/>
           <CostPanel item={summary}/>
         </div>
       </aside>
@@ -744,7 +792,7 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
     const file = path.split(/[/\\]/).pop() || 'Untitled video';
     const name = file.replace(/\.[^.]+$/, '').replace(/[<>:"/\\|?*]/g, ' ').trim().slice(0, 80);
     setImporting({ source: path, name: name || 'Untitled video', source_language: preferences.source, target_language: preferences.target,
-      workflow: preferences.workflow, folder: page === 'Projects' && !showDeleted ? folder : null });
+      workflow: preferences.workflow, soundtrack_mode: 'dub_only', folder: page === 'Projects' && !showDeleted ? folder : null });
   }, [preferences, page, showDeleted, folder]);
   useEffect(() => {
     if (!isTauri()) return;
@@ -822,7 +870,7 @@ export function App({ initialAppearance }: { initialAppearance: Appearance }) {
     void request.then(value => {
       if (activeRef.current === id) setDetail(value);
       if (segmentId !== undefined) notify(`Voice for line ${segmentId} is ready to preview.`);
-      else if (action === 'separate') notify('Vocals are separated. Listen to them in the monitor.');
+      else if (action === 'separate' && value.soundtrack_mode === 'preserve') notify('Vocals are separated. Listen to them in the monitor.');
       else if (value.summary.progress.stage === 'complete') notify('Dubbed video is ready.');
     }).catch(error => notify(String(error))).finally(() => {
       setJobs(previous => Object.fromEntries(Object.entries(previous).filter(([project]) => project !== id)));

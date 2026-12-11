@@ -12,7 +12,7 @@ Dubbing Machine turns a video into a dubbed MP4 with subtitles. Swahili is the d
 
 ## Download a build
 
-In the GitHub repository, open **Actions → Build desktop apps**, select a successful run, and download the matching artifact. Unzip the artifact to get the installer.
+Choose your installer on the [latest GitHub release](https://github.com/kefamgaya/Dubbing-Machine/releases/latest). Development builds are also available from **Actions → Build desktop apps**.
 
 | Platform | Artifact | Package |
 | --- | --- | --- |
@@ -27,14 +27,20 @@ Open the Windows installer or the macOS disk image. On Linux, make the extracted
 
 1. Open **API Keys** and save your Gemini and OpenRouter keys. Dubbing Machine keeps keys in your OS credential store.
 2. Choose or drop a video on **Home**. Name the project and pick the source and target languages.
-3. Choose **Automatic** to run the full workflow, or **Step by step** to run **Separate audio layers → Transcribe → Translate → Dub and render**. In step-by-step mode, you can review dialogue and edit translations before speech generation.
+3. Leave **Export audio** set to **Dub only · mute original audio**. Choose **Automatic** to transcribe the video, translate the dialogue into Swahili, and generate voices for each speaker. Choose **Step by step** to review or edit the transcript and translation between stages.
 4. Preview the result and choose **Export MP4**. The project also saves the original and translated SRT subtitle files.
 
 FFmpeg and FFprobe are selected from PATH when available. Otherwise, the app downloads and verifies both tools on first use. It checks managed installations for updates and keeps the working version if an update fails.
 
+### Add your own soundtrack
+
+**Dub only** is the default for new desktop projects. The original audio is used for transcription, then excluded entirely from the exported MP4. You can select this mode on an existing project in **Dubbing → Export audio**.
+
+Choose **Add background music** to import a local audio file. Dubbing Machine keeps a project copy as a quiet background bed, loops short tracks, and trims long ones to fit. Choose **Re-render saved audio** to apply a music change once the voices are ready. Choose **Remove music** for a voices-only export.
+
 ### Preserve the original soundtrack
 
-Audio separation comes first in the automatic workflow. In step-by-step mode, choose **Separate audio layers** before transcription. BandIt v2 separates the source soundtrack locally into dialogue, music, and effects. The export keeps the original audio between lines and mixes the music and effects under the new voices during each line. A supplied music-and-effects file at `audio/background.wav` takes priority. A video with no detected dialogue keeps its original soundtrack.
+Choose **Dub + original music and effects** to use audio separation. In this mode, audio separation comes first in the automatic workflow. In step-by-step mode, choose **Separate audio layers** before transcription. BandIt v2 separates the source soundtrack locally into dialogue, music, and effects. The export keeps the original audio between lines and mixes the music and effects under the new voices during each line. A supplied music-and-effects file at `audio/background.wav` takes priority. A video with no detected dialogue keeps its original soundtrack.
 
 In **Settings → BandIt offline setup**, choose a processing device and select **Download BandIt** to prepare it before dubbing. The multilingual model download is about 447 MB, plus the local runtime. The first run can also set it up automatically. After setup, separation works offline and adds zero API charges. CPU is the default. Windows and Linux x64 can use an optional NVIDIA CUDA runtime, which needs a larger download. BandIt can fall back to CPU when CUDA is unavailable or runs out of memory during inference.
 

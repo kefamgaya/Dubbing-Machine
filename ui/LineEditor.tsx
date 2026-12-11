@@ -32,12 +32,12 @@ export function LineEditor({ line, value, length, cancel, save }: {
 
 const size = (bytes: number) => bytes < 1_000_000_000 ? `${Math.ceil(bytes / 1_000_000)} MB` : `${(bytes / 1_000_000_000).toFixed(1)} GB`;
 
-export function DriveSpace({ space }: { space: Detail['space'] }) {
+export function DriveSpace({ space, includeSeparation }: { space: Detail['space']; includeSeparation: boolean }) {
   const free = space.available_bytes;
   return <div className="drive-space">
     <strong>Project drive</strong>
     <span>{free === null ? 'Free space unavailable' : `${size(free)} free`}</span>
-    <small>Estimated additional space · separation {size(space.separation_bytes)} · through export {size(space.render_bytes)}</small>
+    <small>Estimated additional space · {includeSeparation && <>separation {size(space.separation_bytes)} · </>}through export {size(space.render_bytes)}</small>
     {free !== null && free < space.render_bytes && <p className="error">Free about {size(space.render_bytes - free)} more for export.</p>}
   </div>;
 }

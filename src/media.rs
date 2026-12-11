@@ -207,6 +207,47 @@ pub async fn normalize_background(
     .await
 }
 
+/// Prepare a quiet music bed of exactly the project length. Short tracks loop.
+pub async fn prepare_music(
+    tools: &MediaTools,
+    source: &Path,
+    output: &Path,
+    duration_ms: u64,
+) -> Result<()> {
+    let mut cmd = ffmpeg(tools);
+    cmd.args([
+        "-protocol_whitelist",
+        "file,pipe",
+        "-stream_loop",
+        "-1",
+        "-i",
+    ])
+    .arg(source)
+    .args([
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-af",
+        "aresample=48000:async=1:first_pts=0,volume=0.2,apad",
+        "-ac",
+        "2",
+        "-ar",
+        &SAMPLE_RATE.to_string(),
+        "-c:a",
+        "pcm_s16le",
+        "-t",
+        &seconds(duration_ms),
+    ])
+    .arg(output);
+    run(cmd).await.context("Prepare background music")?;
+    let wav = WavReader::open(output)?;
+    ensure!(
+        u64::from(wav.duration()) == frames(duration_ms)?,
+        "Background music could not fill the video duration"
+    );
+    Ok(())
+}
+
 pub async fn mux(
     tools: &MediaTools,
     source: &Path,

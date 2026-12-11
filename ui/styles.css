@@ -506,3 +506,8 @@ button.clip { border: 0; font-family: inherit; text-align: left; }
 .voice-row .casting-controls select { max-width: 100%; }
 .line-edit .line-times { flex-basis: 100%; }
 .line-times input { padding: 5px; border: 1px solid var(--line); border-radius: 5px; background: transparent; color: inherit; }
+
+.soundtrack-mode { display: grid; gap: 5px; }
+.soundtrack-mode select { width: 100%; min-width: 0; }
+.background-music { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.background-music p { flex-basis: 100%; }

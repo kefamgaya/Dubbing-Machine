@@ -202,14 +202,15 @@ export function Monitor({ detail, source, setSource, request, onTime, onPlay, on
     if (event.key === 'ArrowRight' && !target.closest('button')) { event.preventDefault(); seek(time + 5); }
   }
 
-  const names = detail.layers?.dialogue_only ? { ...labels, vocals: 'Speech' } : labels;
+  const dubOnly = detail.soundtrack_mode === 'dub_only';
+  const names = dubOnly ? { ...labels, background: 'Music' } : detail.layers?.dialogue_only ? { ...labels, vocals: 'Speech' } : labels;
   const percent = length > 0 ? Math.min(100, (time / length) * 100) : 0;
   const segments = detail.transcript ?? [];
   return <div className="monitor" ref={monitor} tabIndex={-1} onKeyDown={onKey}>
     <div className="preview-toolbar">
       <span><Video size={17}/> Monitor</span>
       <div className="source-switch" role="group" aria-label="What to play">
-        {(Object.keys(names) as Source[]).map(item => <button key={item} type="button" disabled={!urls[item]}
+        {(Object.keys(names) as Source[]).filter(item => !dubOnly || item !== 'vocals').map(item => <button key={item} type="button" disabled={!urls[item]}
           aria-pressed={selected === item} title={urls[item] ? `Play ${names[item].toLowerCase()}` : unavailable[item]}
           onClick={() => { setOpenError(''); setFailure(''); setSource(item); }}>
           {item === 'vocals' ? <AudioLines size={15}/> : item === 'background' ? <Music size={15}/> : null}{names[item]}
@@ -249,7 +250,7 @@ export function Monitor({ detail, source, setSource, request, onTime, onPlay, on
           onCanPlay={() => setBuffering(false)}
           onError={() => void fallback()}/>
         {layer && <span className="monitor-badge">{selected === 'vocals' ? <AudioLines size={14}/> : <Music size={14}/>}
-          {selected === 'vocals' ? 'Vocals only' : 'Music and effects only'}</span>}
+          {selected === 'vocals' ? 'Vocals only' : dubOnly ? 'Custom background music' : 'Music and effects only'}</span>}
         {buffering && playing && <span className="monitor-buffering" aria-hidden="true"><LoaderCircle className="spin" size={30}/></span>}
       </>}
       <audio ref={audio} src={layer ?? undefined} preload="auto"

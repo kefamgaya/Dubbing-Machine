@@ -1,6 +1,7 @@
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 export type Mode = 'automatic' | 'manual';
+export type SoundtrackMode = 'dub_only' | 'preserve';
 export type Appearance = 'light' | 'dark';
 export type InferenceProvider = 'gemini' | 'open_router';
 export type Provider = InferenceProvider | 'byteplus';
@@ -74,7 +75,8 @@ export interface Detail {
   speaker_links: Record<string, string>;
   space: { available_bytes: number | null; separation_bytes: number; render_bytes: number };
   translations: Record<number, string>; translation_ready: boolean;
-  soundtrack: 'automatic' | 'separated' | 'provided' | 'original'; can_render_saved: boolean;
+  soundtrack: 'automatic' | 'separated' | 'provided' | 'original' | 'dub_only'; can_render_saved: boolean;
+  soundtrack_mode: SoundtrackMode; has_background_music: boolean;
   voices: Record<string, VoiceMatch>; default_voice: string; models: ModelConfig; model_override: boolean;
 }
 export interface Preferences {
@@ -90,7 +92,7 @@ export interface MdxStatus {
 }
 export type SetupProgress = { stage: 'downloading_model'; downloaded: number; total: number } | { stage: 'installing_runtime' };
 export type UpdateStatus = { status: 'current' } | { status: 'ready'; version: string };
-export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode; folder: string | null }
+export interface ImportRequest { source: string; name: string; source_language: string; target_language: string; workflow: Mode; soundtrack_mode: SoundtrackMode; folder: string | null }
 
 export const api = {
   list: () => invoke<Summary[]>('list_projects'),
@@ -111,6 +113,8 @@ export const api = {
   run: (id: string, action: Action, refresh: boolean) => invoke<Detail>('process_project', { id, action, refresh }),
   workflow: (id: string, workflow: Mode) => invoke<Detail>('set_workflow', { id, workflow }),
   models: (id: string, models: ModelConfig | null) => invoke<Detail>('set_project_models', { id, models }),
+  soundtrackMode: (id: string, mode: SoundtrackMode) => invoke<Detail>('set_soundtrack_mode', { id, mode }),
+  backgroundMusic: (id: string, source: string | null) => invoke<Detail>('set_background_music', { id, source }),
   separator: (id: string, model: SeparationModel) => invoke<Detail>('set_project_separator', { id, model }),
   line: (id: string, segmentId: number, translated: boolean, text: string, startMs: number, endMs: number) => invoke<Detail>('save_line', { id, segmentId, translated, text, startMs, endMs }),
   regenerateLine: (id: string, segmentId: number) => invoke<Detail>('regenerate_line', { id, segmentId }),

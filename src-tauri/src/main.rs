@@ -6,7 +6,7 @@ use dubbing_machine::{
     mdx, media,
     media_server::MediaServer,
     pipeline::{self, ManualStage, RunMode, Through},
-    project::{self, Progress, Project, Segment, Speakers, Stage, Translation},
+    project::{self, Progress, Project, Segment, SoundtrackMode, Speakers, Stage, Translation},
     providers::{BanditDevice, CloudInference, Provider, SeparationModel, Settings, Workflow},
     separation, storage,
     tools::ToolManager,
@@ -267,6 +267,8 @@ struct Detail {
     translations: BTreeMap<u32, String>,
     translation_ready: bool,
     soundtrack: SoundtrackSource,
+    soundtrack_mode: SoundtrackMode,
+    has_background_music: bool,
     can_render_saved: bool,
     voices: BTreeMap<String, VoiceMatch>,
     default_voice: String,
@@ -281,6 +283,7 @@ enum SoundtrackSource {
     Separated,
     Provided,
     Original,
+    DubOnly,
 }
 
 fn file_asset(app: &AppHandle, path: &Path) -> Result<Option<String>> {
@@ -368,29 +371,43 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
     );
     let summary = summary(app, library, path, &project)?;
     let server = app.state::<MediaServer>();
-    let dialogue = transcript
-        .as_deref()
-        .and_then(|lines| pipeline::dialogue_layers(path, separation_model, lines));
-    let layers = match dialogue {
-        Some(dialogue) => Some(LayerMedia {
-            vocals: server.url(&dialogue.speech),
-            background: server.url(&dialogue.bed),
-            dialogue_only: true,
-            windows: dialogue.windows,
-        }),
-        None => pipeline::saved_layers(path, separation_model).map(|saved| LayerMedia {
-            vocals: saved.vocals.and_then(|track| server.url(&track)),
-            background: match saved.background.as_slice() {
-                [track] => server.url(track),
-                _ => None,
-            },
+    let music = path.join(project::CUSTOM_MUSIC);
+    let has_background_music = music.is_file();
+    let dub_only = project.soundtrack_mode == SoundtrackMode::DubOnly;
+    let layers = if dub_only {
+        server.url(&music).map(|url| LayerMedia {
+            vocals: None,
+            background: Some(url),
             dialogue_only: false,
             windows: Vec::new(),
-        }),
+        })
+    } else {
+        let dialogue = transcript
+            .as_deref()
+            .and_then(|lines| pipeline::dialogue_layers(path, separation_model, lines));
+        match dialogue {
+            Some(dialogue) => Some(LayerMedia {
+                vocals: server.url(&dialogue.speech),
+                background: server.url(&dialogue.bed),
+                dialogue_only: true,
+                windows: dialogue.windows,
+            }),
+            None => pipeline::saved_layers(path, separation_model).map(|saved| LayerMedia {
+                vocals: saved.vocals.and_then(|track| server.url(&track)),
+                background: match saved.background.as_slice() {
+                    [track] => server.url(track),
+                    _ => None,
+                },
+                dialogue_only: false,
+                windows: Vec::new(),
+            }),
+        }
     };
     let clips = pipeline::voice_takes(path, &project, lines, &translated, &casting, &settings)?;
     let space = pipeline::project_space(path, &project, separation_model, transcript.as_deref())?;
-    let soundtrack = if path.join("audio/background.wav").is_file() {
+    let soundtrack = if dub_only {
+        SoundtrackSource::DubOnly
+    } else if path.join("audio/background.wav").is_file() {
         SoundtrackSource::Provided
     } else if transcript.as_ref().is_some_and(Vec::is_empty)
         || path.join("audio/no-source-audio").is_file()
@@ -424,6 +441,8 @@ fn detail(app: &AppHandle, library: &Library, path: &Path) -> Result<Detail> {
         transcript,
         translation_ready,
         soundtrack,
+        soundtrack_mode: project.soundtrack_mode,
+        has_background_music,
         can_render_saved,
         translations: translated
             .segments
@@ -471,6 +490,7 @@ struct ImportRequest {
     source_language: String,
     target_language: String,
     workflow: Workflow,
+    soundtrack_mode: Option<SoundtrackMode>,
     folder: Option<String>,
 }
 
@@ -509,7 +529,8 @@ async fn import_project(
         &source,
         request.source_language.trim(),
         request.target_language.trim(),
-        |path| {
+        |path, project| {
+            project.soundtrack_mode = request.soundtrack_mode.unwrap_or(SoundtrackMode::DubOnly);
             storage::save(
                 &path.join("desktop.json"),
                 &ProjectPreferences {
@@ -675,6 +696,43 @@ fn set_project_separator(
         storage::save(&saved, &prefs)?;
         detail(&app, &library, &path)
     })())
+}
+
+#[tauri::command]
+fn set_soundtrack_mode(
+    app: AppHandle,
+    library: State<'_, Library>,
+    id: String,
+    mode: SoundtrackMode,
+) -> Ipc<Detail> {
+    ipc((|| {
+        let path = library.project(&id)?;
+        project::set_soundtrack_mode(&path, mode)?;
+        detail(&app, &library, &path)
+    })())
+}
+
+#[tauri::command]
+async fn set_background_music(
+    app: AppHandle,
+    library: State<'_, Library>,
+    updates: State<'_, AppUpdates>,
+    id: String,
+    source: Option<String>,
+) -> Ipc<Detail> {
+    ipc(async {
+        let _work = allow_work(&updates)?;
+        let path = library.project(&id)?;
+        let tools = if source.is_some() {
+            Some(ToolManager::new(&library.data).resolve(false).await?)
+        } else {
+            None
+        };
+        project::set_background_music(&path, tools.as_ref(), source.as_deref().map(Path::new))
+            .await?;
+        detail(&app, &library, &path)
+    }
+    .await)
 }
 
 #[tauri::command]
@@ -1167,6 +1225,8 @@ fn main() {
             set_workflow,
             set_project_models,
             set_project_separator,
+            set_soundtrack_mode,
+            set_background_music,
             save_line,
             regenerate_line,
             preview_line,

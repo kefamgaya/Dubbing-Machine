@@ -10,7 +10,7 @@ const steps: { id: StepId; label: string; description: string; icon: ComponentTy
   { id: 'transcribe', label: 'Transcribe', description: 'Timed dialogue and speakers from the original audio', icon: AudioLines },
   { id: 'translate', label: 'Translate', description: 'Adapt every line to the target language', icon: Languages },
   { id: 'voices', label: 'Generate voices', description: 'New voices for each line and speaker', icon: Mic },
-  { id: 'render', label: 'Render video', description: 'Mix the voices over the music and effects', icon: Clapperboard },
+  { id: 'render', label: 'Render video', description: 'Mix the new voices and export the video', icon: Clapperboard },
 ];
 
 const stepOfStage: Partial<Record<Stage, StepId>> = {
@@ -116,14 +116,15 @@ export function PipelineSteps({ detail, busy, locked, manual, run, retry }: {
     }
   }
 
-  const completedSteps = steps.filter(step => done[step.id]).length;
+  const visibleSteps = detail.soundtrack_mode === 'dub_only' ? steps.filter(step => step.id !== 'separate') : steps;
+  const completedSteps = visibleSteps.filter(step => done[step.id]).length;
   return <div className="pipeline">
     <div className="pipeline-summary">
-      <span>{busy ? title[progress.stage] : completedSteps === steps.length ? 'All steps complete' : `${completedSteps} of ${steps.length} steps complete`}</span>
+      <span>{busy ? title[progress.stage] : completedSteps === visibleSteps.length ? 'All steps complete' : `${completedSteps} of ${visibleSteps.length} steps complete`}</span>
       {busy && clock.elapsed > 0 && <span>{span(clock.elapsed)} elapsed</span>}
     </div>
     <ol className="pipeline-steps">
-      {steps.map((step, index) => {
+      {visibleSteps.map((step, index) => {
         const value = state(step.id);
         const action = stepAction(step.id);
         const Icon = step.icon;

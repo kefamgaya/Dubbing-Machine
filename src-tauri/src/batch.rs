@@ -314,6 +314,7 @@ async fn process_item(
                     source_language,
                     target_language,
                     workflow: Workflow::Automatic,
+                    soundtrack_mode: None,
                     folder: Some(queue.folder.clone()),
                 },
                 Some(batch_item),

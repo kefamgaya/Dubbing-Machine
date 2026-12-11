@@ -2,7 +2,9 @@ use crate::{
     cost::CostStage,
     dialogue, mdx,
     media::{self, Clip},
-    project::{self, Progress, Project, Segment, Stage, TranslatedSegment, Translation},
+    project::{
+        self, Progress, Project, Segment, SoundtrackMode, Stage, TranslatedSegment, Translation,
+    },
     providers::{
         BanditDevice, Inference, InferenceEngine, Provider, ResponseError, SeparationModel,
         Settings, Speech, Usage, Utterance,
@@ -332,6 +334,10 @@ impl<'a> Job<'a> {
         mode: RunMode,
         refresh: bool,
     ) -> Result<()> {
+        let dub_only = project.soundtrack_mode == SoundtrackMode::DubOnly;
+        if dub_only && matches!(mode, RunMode::Only(ManualStage::Separate)) {
+            return Ok(());
+        }
         if matches!(
             mode,
             RunMode::Through(Through::Export)
@@ -351,7 +357,7 @@ impl<'a> Job<'a> {
                 budget.render_bytes
             };
             if let Err(error) = budget.check(required) {
-                let stage = if matches!(mode, RunMode::Only(ManualStage::Dub)) {
+                let stage = if dub_only || matches!(mode, RunMode::Only(ManualStage::Dub)) {
                     Stage::Rendering
                 } else {
                     Stage::PreparingSoundtrack
@@ -360,10 +366,12 @@ impl<'a> Job<'a> {
                 return Err(error);
             }
         }
-        if matches!(
-            mode,
-            RunMode::Through(Through::Export) | RunMode::Only(ManualStage::Separate)
-        ) {
+        if !dub_only
+            && matches!(
+                mode,
+                RunMode::Through(Through::Export) | RunMode::Only(ManualStage::Separate)
+            )
+        {
             let previous = std::mem::take(&mut self.progress);
             self.prepare_soundtrack(project, settings).await?;
             if let Ok(transcript) = self.saved_transcript(project) {
@@ -394,8 +402,10 @@ impl<'a> Job<'a> {
                     &transcript,
                     |segment| &segment.text,
                 )?;
-                self.refresh_dialogue(settings.separation_model, &transcript)
-                    .await;
+                if !dub_only {
+                    self.refresh_dialogue(settings.separation_model, &transcript)
+                        .await;
+                }
                 if matches!(
                     mode,
                     RunMode::Through(Through::Transcript) | RunMode::Only(ManualStage::Transcribe)
@@ -772,6 +782,10 @@ impl<'a> Job<'a> {
         scratch: &Path,
         settings: &Settings,
     ) -> Result<Option<media::Soundtrack>> {
+        if project.soundtrack_mode == SoundtrackMode::DubOnly {
+            let music = self.path.join(project::CUSTOM_MUSIC);
+            return Ok(music.try_exists()?.then_some(media::Soundtrack::Bed(music)));
+        }
         let tools = self.media_tools()?;
         let override_track = self.path.join("audio/background.wav");
         let original = self.path.join(&project.original);
